@@ -1,0 +1,279 @@
+// Copyright 2026 Daniel Morris
+// SPDX-License-Identifier: Apache-2.0
+
+//! Zero-`unsafe` PostgreSQL Wire Protocol v3.0 frontend/backend message codec.
+
+use crate::fsm::{validate_bind_params, validate_pg_msg_len};
+
+// Backend message type tags
+pub const MSG_AUTH: u8 = b'R';
+pub const MSG_PARAM_STATUS: u8 = b'S';
+pub const MSG_BACKEND_KEY: u8 = b'K';
+pub const MSG_READY_FOR_QUERY: u8 = b'Z';
+pub const MSG_ROW_DESC: u8 = b'T';
+pub const MSG_DATA_ROW: u8 = b'D';
+pub const MSG_CMD_COMPLETE: u8 = b'C';
+pub const MSG_EMPTY_QUERY: u8 = b'I';
+pub const MSG_PARSE_COMPLETE: u8 = b'1';
+pub const MSG_BIND_COMPLETE: u8 = b'2';
+pub const MSG_NO_DATA: u8 = b'n';
+pub const MSG_ERROR: u8 = b'E';
+pub const MSG_NOTICE: u8 = b'N';
+
+// Authentication sub-codes
+pub const AUTH_OK: u32 = 0;
+pub const AUTH_CLEARTEXT: u32 = 3;
+pub const AUTH_SASL: u32 = 10;
+pub const AUTH_SASL_CONTINUE: u32 = 11;
+pub const AUTH_SASL_FINAL: u32 = 12;
+
+fn push_u16_be(out: &mut Vec<u8>, v: u16) {
+    out.push((v >> 8) as u8);
+    out.push((v & 0xff) as u8);
+}
+
+fn push_u32_be(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_be_bytes());
+}
+
+fn push_cstr(out: &mut Vec<u8>, s: &str) {
+    out.extend_from_slice(s.as_bytes());
+    out.push(0);
+}
+
+fn wrap_tagged(tag: u8, body: &[u8]) -> Vec<u8> {
+    let len = body.len().saturating_add(4);
+    let mut out = Vec::with_capacity(len.saturating_add(1));
+    out.push(tag);
+    push_u32_be(&mut out, (len & 0xffff_ffff) as u32);
+    out.extend_from_slice(body);
+    out
+}
+
+pub fn rd_u16_be(b: &[u8], off: usize) -> Option<u16> {
+    if b.len() < 2 || off > b.len() - 2 { return None; }
+    Some(((b[off] as u16) << 8) | (b[off + 1] as u16))
+}
+
+pub fn rd_u32_be(b: &[u8], off: usize) -> Option<u32> {
+    if b.len() < 4 || off > b.len() - 4 { return None; }
+    Some(u32::from_be_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]]))
+}
+
+pub fn rd_i32_be(b: &[u8], off: usize) -> Option<i32> {
+    if b.len() < 4 || off > b.len() - 4 { return None; }
+    Some(i32::from_be_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]]))
+}
+
+/// Encode PG v3 `SSLRequest` (`len=8, code=80877103`).
+pub fn encode_ssl_request() -> [u8; 8] {
+    [0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f]
+}
+
+/// Encode PG v3 `StartupMessage` (`protocol=3.0`, `user`, `database`, `client_encoding=UTF8`).
+pub fn encode_startup(user: &str, database: &str) -> Vec<u8> {
+    let mut body: Vec<u8> = Vec::with_capacity(64);
+    push_u32_be(&mut body, 196_608); // 3.0
+    push_cstr(&mut body, "user");
+    push_cstr(&mut body, user);
+    push_cstr(&mut body, "database");
+    push_cstr(&mut body, database);
+    push_cstr(&mut body, "client_encoding");
+    push_cstr(&mut body, "UTF8");
+    body.push(0);
+    let len = body.len().saturating_add(4);
+    let mut out = Vec::with_capacity(len);
+    push_u32_be(&mut out, (len & 0xffff_ffff) as u32);
+    out.extend_from_slice(body.as_slice());
+    out
+}
+
+/// Encode `SASLInitialResponse` (`'p'`, mechanism name, initial client-first bytes).
+pub fn encode_sasl_initial(mech: &str, initial_data: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(mech.len().saturating_add(initial_data.len()).saturating_add(8));
+    push_cstr(&mut body, mech);
+    push_u32_be(&mut body, (initial_data.len() & 0xffff_ffff) as u32);
+    body.extend_from_slice(initial_data);
+    wrap_tagged(b'p', body.as_slice())
+}
+
+/// Encode `SASLResponse` (`'p'`, client-final bytes).
+pub fn encode_sasl_response(data: &[u8]) -> Vec<u8> {
+    wrap_tagged(b'p', data)
+}
+
+/// Encode `PasswordMessage` (`'p'`, cleartext fallback if server demands it).
+pub fn encode_password(password: &str) -> Vec<u8> {
+    let mut body = Vec::with_capacity(password.len().saturating_add(1));
+    push_cstr(&mut body, password);
+    wrap_tagged(b'p', body.as_slice())
+}
+
+/// Encode PG v3 Simple Query (`'Q'`).
+pub fn encode_simple_query(sql: &str) -> Vec<u8> {
+    let mut body = Vec::with_capacity(sql.len().saturating_add(1));
+    push_cstr(&mut body, sql);
+    wrap_tagged(b'Q', body.as_slice())
+}
+
+/// Encode PG v3 Extended Query `Parse` (`'P'`).
+pub fn encode_parse(stmt_name: &str, sql: &str) -> Vec<u8> {
+    let mut body = Vec::with_capacity(stmt_name.len().saturating_add(sql.len()).saturating_add(8));
+    push_cstr(&mut body, stmt_name);
+    push_cstr(&mut body, sql);
+    push_u16_be(&mut body, 0); // let server infer parameter OIDs
+    wrap_tagged(b'P', body.as_slice())
+}
+
+/// Count maximum `$1..$N` parameter placeholder index in a SQL template (skipping single-quoted strings).
+#[partial]
+pub fn count_dollar_placeholders(sql: &str) -> u32 {
+    let b = sql.as_bytes();
+    let mut max_n: u32 = 0;
+    let mut in_sq = false;
+    let mut i: usize = 0;
+    while i < b.len() {
+        if b[i] == b'\'' {
+            in_sq = !in_sq;
+            i = i.saturating_add(1);
+            continue;
+        }
+        if !in_sq && b[i] == b'$' {
+            let mut j = i.saturating_add(1);
+            let mut val: u32 = 0;
+            let mut any = false;
+            while j < b.len() && b[j] >= b'0' && b[j] <= b'9' {
+                val = val.saturating_mul(10).saturating_add((b[j] - b'0') as u32);
+                any = true;
+                j = j.saturating_add(1);
+            }
+            if any && val > max_n { max_n = val; }
+            i = j;
+            continue;
+        }
+        i = i.saturating_add(1);
+    }
+    max_n
+}
+
+/// Encode PG v3 Extended Query `Bind` (`'B'`), enforcing AnTT-proved `validate_bind_params`.
+#[partial]
+pub fn encode_bind(portal: &str, stmt: &str, expected_placeholders: u32, params: &[Option<Vec<u8>>]) -> Option<Vec<u8>> {
+    let count_u32 = if params.len() > 65_535 { 65_536u32 } else { (params.len() & 0xffff) as u32 };
+    if validate_bind_params(expected_placeholders, count_u32) == 0 {
+        return None;
+    }
+    let mut body = Vec::with_capacity(64);
+    push_cstr(&mut body, portal);
+    push_cstr(&mut body, stmt);
+    push_u16_be(&mut body, 0); // all parameters text format
+    push_u16_be(&mut body, (count_u32 & 0xffff) as u16);
+    let mut i: usize = 0;
+    while i < params.len() {
+        match params[i] {
+            None => { body.extend_from_slice(&(-1i32).to_be_bytes()); }
+            Some(ref v) => {
+                push_u32_be(&mut body, (v.len() & 0xffff_ffff) as u32);
+                body.extend_from_slice(v.as_slice());
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    push_u16_be(&mut body, 0); // all result columns text format
+    Some(wrap_tagged(b'B', body.as_slice()))
+}
+
+pub fn encode_describe_portal(portal: &str) -> Vec<u8> {
+    let mut body = Vec::with_capacity(portal.len().saturating_add(2));
+    body.push(b'P');
+    push_cstr(&mut body, portal);
+    wrap_tagged(b'D', body.as_slice())
+}
+
+pub fn encode_execute(portal: &str, max_rows: u32) -> Vec<u8> {
+    let mut body = Vec::with_capacity(portal.len().saturating_add(6));
+    push_cstr(&mut body, portal);
+    push_u32_be(&mut body, max_rows);
+    wrap_tagged(b'E', body.as_slice())
+}
+
+pub fn encode_sync() -> Vec<u8> { wrap_tagged(b'S', &[]) }
+pub fn encode_terminate() -> Vec<u8> { wrap_tagged(b'X', &[]) }
+
+/// Decode 5-byte backend message header `[tag, u32 len]` via proved `validate_pg_msg_len`.
+/// Returns `(tag, payload_len)` where `payload_len = len - 4`.
+pub fn decode_backend_header(hdr: &[u8; 5]) -> Option<(u8, usize)> {
+    let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]);
+    if validate_pg_msg_len(len) == 0 { return None; }
+    Some((hdr[0], (len - 4) as usize))
+}
+
+/// Decode `RowDescription` (`'T'`) column names.
+#[partial]
+pub fn decode_row_description(payload: &[u8]) -> Option<Vec<String>> {
+    let ncols = rd_u16_be(payload, 0)? as usize;
+    let mut cols: Vec<String> = Vec::with_capacity(ncols);
+    let mut off: usize = 2;
+    let mut c: usize = 0;
+    while c < ncols {
+        let start = off;
+        while off < payload.len() && payload[off] != 0 { off = off.saturating_add(1); }
+        if off >= payload.len() { return None; }
+        let name = if start <= off && off <= payload.len() {
+            match core::str::from_utf8(&payload[start..off]) { Ok(s) => String::from(s), Err(_) => String::new() }
+        } else { String::new() };
+        cols.push(name);
+        off = off.saturating_add(1); // skip NUL
+        let Some(next) = off.checked_add(18) else { return None; }; // 18 bytes of OID/attr metadata
+        if next > payload.len() { return None; }
+        off = next;
+        c = c.saturating_add(1);
+    }
+    Some(cols)
+}
+
+/// Decode `DataRow` (`'D'`) fields (`None` for SQL `NULL`, `Some(bytes)` otherwise).
+#[partial]
+pub fn decode_data_row(payload: &[u8]) -> Option<Vec<Option<Vec<u8>>>> {
+    let ncols = rd_u16_be(payload, 0)? as usize;
+    let mut fields: Vec<Option<Vec<u8>>> = Vec::with_capacity(ncols);
+    let mut off: usize = 2;
+    let mut c: usize = 0;
+    while c < ncols {
+        let flen = rd_i32_be(payload, off)?;
+        off = off.saturating_add(4);
+        if flen < 0 {
+            fields.push(None);
+        } else {
+            let ulen = flen as usize;
+            let Some(end) = off.checked_add(ulen) else { return None; };
+            if end > payload.len() || off > end { return None; }
+            fields.push(Some(payload[off..end].to_vec()));
+            off = end;
+        }
+        c = c.saturating_add(1);
+    }
+    Some(fields)
+}
+
+/// Extract readable `Severity: Code: Message` text from an `ErrorResponse` (`'E'`) payload.
+#[partial]
+pub fn decode_error_message(payload: &[u8]) -> String {
+    let mut off: usize = 0;
+    let mut msg = String::new();
+    while off < payload.len() {
+        let kind = payload[off];
+        off = off.saturating_add(1);
+        if kind == 0 { break; }
+        let start = off;
+        while off < payload.len() && payload[off] != 0 { off = off.saturating_add(1); }
+        if (kind == b'S' || kind == b'C' || kind == b'M') && start <= off && off <= payload.len() {
+            if let Ok(s) = core::str::from_utf8(&payload[start..off]) {
+                if !msg.is_empty() { msg.push_str(": "); }
+                msg.push_str(s);
+            }
+        }
+        off = off.saturating_add(1);
+    }
+    msg
+}

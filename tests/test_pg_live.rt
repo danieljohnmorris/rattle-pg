@@ -1,0 +1,295 @@
+// Copyright 2026 Daniel Morris
+// SPDX-License-Identifier: Apache-2.0
+
+//! End-to-end PostgreSQL v3 live integration test (`postgres:16-alpine` Docker) + deterministic `SimCluster`
+//! SSLRequest TLS 1.3 upgrade & partition-recovery test.
+//!
+//! Usage:
+//!   test_pg_live sim                # runs deterministic SimCluster PG + SSLRequest TLS 1.3 + partition test
+//!   test_pg_live live [port]        # runs BOTH SimCluster AND live Docker Postgres 16 SCRAM-SHA-256 suite
+
+use rattle_async::io::{read_exact, write_all};
+use rattle_async::net::{AsyncTcpStream, SocketAddrV4};
+use rattle_async::reactor::monotonic_now_ms;
+use rattle_async::{Runtime, RuntimeBuilder};
+use rattle_pg::{PgClient, PgError, PgPool, PgValue};
+use rattle_pg_core::{S_IN_FAILED_TX, S_READY_IDLE, rd_u32_be};
+use rattle_tls::{ClientConfig, ServerConfig, TlsAcceptor};
+
+#[partial]
+fn parse_u16_str(s: &str) -> u16 {
+    let b = s.as_bytes();
+    let mut acc: u32 = 0;
+    let mut i: usize = 0;
+    while i < b.len() {
+        if b[i] >= b'0' && b[i] <= b'9' {
+            acc = acc.saturating_mul(10).saturating_add((b[i] - b'0') as u32);
+        }
+        i = i.saturating_add(1);
+    }
+    if acc > 65535 { 15432 } else { acc as u16 }
+}
+
+/// Minimal PG v3 backend frame helper for deterministic `SimCluster` testing (TLS SSLRequest + Simple/Extended query).
+#[partial]
+fn mock_pg_frame(tag: u8, payload: &[u8]) -> Vec<u8> {
+    let len = (payload.len() as u32).saturating_add(4);
+    let mut out = Vec::with_capacity(5 + payload.len());
+    out.push(tag);
+    out.push(((len >> 24) & 0xff) as u8);
+    out.push(((len >> 16) & 0xff) as u8);
+    out.push(((len >> 8) & 0xff) as u8);
+    out.push((len & 0xff) as u8);
+    out.extend_from_slice(payload);
+    out
+}
+
+#[partial] #[unconfined]
+fn run_sim_cluster_pg_partition() -> bool {
+    let t0 = monotonic_now_ms();
+    let cluster = RuntimeBuilder::new_sim_cluster(0x5432_2026).build_sim_cluster();
+    let ok = cluster.block_on_with(|c| async move {
+        c.add_host("app");
+        c.add_host("pgdb");
+        c.set_latency_ms(2, 6);
+        c.set_drop_rate_pct(15);
+
+        let Ok(listener) = c.bind("pgdb", 5432) else { return false; };
+        let srv = c.sim().spawn(async move {
+            let Ok((mut raw, _)) = listener.accept().await else { return false; };
+            let mut len_buf = [0u8; 4];
+            if read_exact(&pin mut raw, &mut len_buf).await.is_err() { return false; }
+            let Some(slen) = rd_u32_be(&len_buf, 0) else { return false; };
+            if slen < 8 || slen > 4096 { return false; }
+            let mut rest = vec![0u8; (slen - 4) as usize];
+            if read_exact(&pin mut raw, rest.as_mut_slice()).await.is_err() { return false; }
+            let mut hello = mock_pg_frame(b'R', &[0, 0, 0, 0]);
+            hello.extend_from_slice(mock_pg_frame(b'Z', b"I").as_slice());
+            if write_all(&pin mut raw, hello.as_slice()).await.is_err() { return false; }
+            let mut qhdr = [0u8; 5];
+            if read_exact(&pin mut raw, &mut qhdr).await.is_err() { return false; }
+            if qhdr[0] != b'Q' { return false; }
+            let qlen = rd_u32_be(&qhdr, 1).unwrap_or(4);
+            let mut qbody = vec![0u8; (qlen.saturating_sub(4)) as usize];
+            if !qbody.is_empty() && read_exact(&pin mut raw, qbody.as_mut_slice()).await.is_err() { return false; }
+            let mut reply = mock_pg_frame(b'C', b"SELECT 1\0");
+            reply.extend_from_slice(mock_pg_frame(b'Z', b"I").as_slice());
+            if write_all(&pin mut raw, reply.as_slice()).await.is_err() { return false; }
+            let mut term = [0u8; 5];
+            let _ = read_exact(&pin mut raw, &mut term).await;
+            true
+        });
+
+        let Ok(raw_cli) = c.connect("app", "pgdb", 5432).await else { return false; };
+        let Ok(mut pg) = PgClient::connect(raw_cli, "rattle", "secret", "rattledb", "simnonce123").await else { return false; };
+
+        c.partition("app", "pgdb");
+        let ch = c.clone();
+        let _ = c.sim().spawn(async move { ch.sim().sleep_ms(40).await; ch.heal("app", "pgdb"); });
+        let Ok(tag) = pg.execute_simple("SELECT 1").await else { return false; };
+        let _ = pg.close().await;
+        srv.await == Ok(true) && tag == "SELECT 1" && pg.fsm_state() == 6
+    });
+    let ms = monotonic_now_ms().saturating_sub(t0);
+    println!("  [sim] PG v3 partition/heal + 15% drop chaos recovery: ok={ok} (wall={ms} ms)");
+    ok
+}
+
+#[partial] #[unconfined]
+fn run_loopback_ssl_request_tls13() -> bool {
+    let Ok(rt) = Runtime::new_current_thread() else { return false; };
+    rt.block_on_with(|h| async move {
+        let Ok(listener) = h.tcp_bind(SocketAddrV4::localhost(0)) else { return false; };
+        let Ok(addr) = listener.local_addr() else { return false; };
+        let acceptor = TlsAcceptor::new(ServerConfig::self_signed_os_random([0x54u8; 32], "pgdb.local"));
+        let srv = h.spawn(async move {
+            let Ok((mut raw, _)) = listener.accept().await else { return false; };
+            let mut req = [0u8; 8];
+            if read_exact(&pin mut raw, &mut req).await.is_err() { return false; }
+            if rd_u32_be(&req, 4) != Some(80_877_103) { return false; }
+            if write_all(&pin mut raw, b"S").await.is_err() { return false; }
+            let Ok(mut tls) = acceptor.accept(raw).await else { return false; };
+            let mut len_buf = [0u8; 4];
+            if read_exact(&pin mut tls, &mut len_buf).await.is_err() { return false; }
+            let Some(slen) = rd_u32_be(&len_buf, 0) else { return false; };
+            let mut rest = vec![0u8; (slen.saturating_sub(4)) as usize];
+            if read_exact(&pin mut tls, rest.as_mut_slice()).await.is_err() { return false; }
+            let mut hello = mock_pg_frame(b'R', &[0, 0, 0, 0]);
+            hello.extend_from_slice(mock_pg_frame(b'Z', b"I").as_slice());
+            if write_all(&pin mut tls, hello.as_slice()).await.is_err() { return false; }
+            let mut qhdr = [0u8; 5];
+            if read_exact(&pin mut tls, &mut qhdr).await.is_err() { return false; }
+            let qlen = rd_u32_be(&qhdr, 1).unwrap_or(4);
+            let mut qbody = vec![0u8; (qlen.saturating_sub(4)) as usize];
+            if !qbody.is_empty() && read_exact(&pin mut tls, qbody.as_mut_slice()).await.is_err() { return false; }
+            let mut reply = mock_pg_frame(b'C', b"SELECT 1\0");
+            reply.extend_from_slice(mock_pg_frame(b'Z', b"I").as_slice());
+            if write_all(&pin mut tls, reply.as_slice()).await.is_err() { return false; }
+            let mut term = [0u8; 5];
+            let _ = read_exact(&pin mut tls, &mut term).await;
+            true
+        });
+        let Ok(tcp) = h.tcp_connect(addr).await else { return false; };
+        let Ok(mut pg) = PgClient::connect_tls(
+            tcp, ClientConfig::with_os_random("pgdb.local"),
+            "rattle", "secret", "rattledb", "tlsnonce123",
+        ).await else { return false; };
+        let Ok(tag) = pg.execute_simple("SELECT 1").await else { return false; };
+        let _ = pg.close().await;
+        let ok = srv.await == Ok(true) && tag == "SELECT 1" && pg.fsm_state() == 6;
+        println!("  [tls] PG v3 SSLRequest -> rattle-tls v0.2.0 TLS 1.3 (AES-128-GCM) + SELECT 1: ok={ok}");
+        ok
+    })
+}
+
+#[partial] #[unconfined]
+fn run_live_postgres(port: u16) -> bool {
+    let Ok(rt) = Runtime::new_current_thread() else { return false; };
+    rt.block_on_with(|h| async move {
+        let addr = SocketAddrV4::localhost(port);
+        let Ok(tcp) = h.tcp_connect(addr).await else {
+            println!("FAIL: TCP connect to 127.0.0.1:{port}");
+            return false;
+        };
+        let Ok(mut cli) = PgClient::connect(
+            tcp, "rattle", "rattle_secret_pw", "rattledb", "rattlePgLiveNonce2026",
+        ).await else {
+            println!("FAIL: SCRAM-SHA-256 auth to live Postgres");
+            return false;
+        };
+        println!("  [live] SCRAM-SHA-256 auth OK (fsm_state={})", cli.fsm_state());
+
+        let _ = cli.execute_simple("DROP TABLE IF EXISTS verified_items").await;
+        if cli.execute_simple("CREATE TABLE verified_items (id INT PRIMARY KEY, name TEXT NOT NULL, score INT NOT NULL)").await.is_err() {
+            println!("FAIL: CREATE TABLE");
+            return false;
+        }
+
+        // Parameterized INSERT with SQL-injection payload safely bound as $2!
+        let sqli_name = String::from("alice'; DROP TABLE verified_items; --");
+        let p1 = vec![PgValue::Int32(1), PgValue::Text(sqli_name.clone()), PgValue::Int32(95)];
+        if cli.query_params("INSERT INTO verified_items (id, name, score) VALUES ($1, $2, $3)", p1.as_slice()).await.is_err() {
+            println!("FAIL: parameterized INSERT 1");
+            return false;
+        }
+        // Param mismatch MUST be rejected client-side by proved `validate_bind_params`!
+        let bad_p = vec![PgValue::Int32(2)];
+        match cli.query_params("INSERT INTO verified_items (id, name, score) VALUES ($1, $2, $3)", bad_p.as_slice()).await {
+            Err(PgError::ParamCountMismatch) => {}
+            _ => {
+                println!("FAIL: param count mismatch was not rejected");
+                return false;
+            }
+        }
+
+        // Parameterized UPDATE & SELECT verifying table intact & injection payload stored verbatim
+        let pu = vec![PgValue::Int32(100), PgValue::Int32(1)];
+        if cli.query_params("UPDATE verified_items SET score = $1 WHERE id = $2", pu.as_slice()).await.is_err() {
+            println!("FAIL: parameterized UPDATE");
+            return false;
+        }
+        let ps = vec![PgValue::Int32(1)];
+        let Ok(rows) = cli.query_params("SELECT id, name, score FROM verified_items WHERE id = $1", ps.as_slice()).await else {
+            println!("FAIL: parameterized SELECT");
+            return false;
+        };
+        if rows.len() != 1 || rows[0].get_i64(0) != Some(1) || rows[0].get_str(1) != Some(sqli_name.as_str()) || rows[0].get_i64(2) != Some(100) {
+            println!("FAIL: SELECT result mismatch");
+            return false;
+        }
+        println!("  [live] Parameterized INSERT/UPDATE/SELECT + SQLi bind separation OK");
+
+        // Transaction COMMIT + deliberate error -> S_IN_FAILED_TX -> client rejects query -> ROLLBACK recovery
+        if cli.begin().await.is_err() { println!("FAIL: BEGIN 1"); return false; }
+        let p2 = vec![PgValue::Int32(2), PgValue::Text(String::from("bob")), PgValue::Int32(88)];
+        if cli.query_params("INSERT INTO verified_items (id, name, score) VALUES ($1, $2, $3)", p2.as_slice()).await.is_err() {
+            println!("FAIL: TX INSERT");
+            return false;
+        }
+        if cli.commit().await.is_err() { println!("FAIL: COMMIT"); return false; }
+
+        if cli.begin().await.is_err() { println!("FAIL: BEGIN 2"); return false; }
+        let dup = vec![PgValue::Int32(1), PgValue::Text(String::from("dup")), PgValue::Int32(0)];
+        let dup_res = cli.query_params("INSERT INTO verified_items (id, name, score) VALUES ($1, $2, $3)", dup.as_slice()).await;
+        if dup_res.is_ok() || cli.fsm_state() != S_IN_FAILED_TX {
+            println!("FAIL: expected ServerError + S_IN_FAILED_TX, got state={}", cli.fsm_state());
+            return false;
+        }
+        // Proved FSM MUST block subsequent queries in failed TX before hitting wire!
+        if cli.execute_simple("SELECT 1").await != Err(PgError::InvalidState) {
+            println!("FAIL: failed TX did not reject query");
+            return false;
+        }
+        if cli.rollback().await.is_err() || cli.fsm_state() != S_READY_IDLE {
+            println!("FAIL: ROLLBACK recovery");
+            return false;
+        }
+        println!("  [live] Transaction COMMIT + InFailedTx block + ROLLBACK recovery OK");
+
+        // 16 pooled queries across bounded PgPool (max_conns = 4)
+        let mut pool: PgPool<AsyncTcpStream> = PgPool::new(4);
+        pool.push_idle(cli);
+        let mut c_idx: u32 = 1;
+        while c_idx < 4 {
+            let Ok(s) = h.tcp_connect(addr).await else { println!("FAIL: pool tcp_connect {c_idx}"); return false; };
+            let mut nonce = String::from("rattlePoolNonce");
+            nonce.push((b'0' + (c_idx as u8)) as char);
+            let c = match PgClient::connect(s, "rattle", "rattle_secret_pw", "rattledb", nonce.as_str()).await {
+                Ok(c) => c,
+                Err(PgError::AuthFailed(m)) => { println!("FAIL: pool auth {c_idx}: {m}"); return false; }
+                Err(PgError::Protocol(m)) => { println!("FAIL: pool proto {c_idx}: {m}"); return false; }
+                Err(PgError::ServerError(m)) => { println!("FAIL: pool srv {c_idx}: {m}"); return false; }
+                Err(_) => { println!("FAIL: pool connect io/state {c_idx}"); return false; }
+            };
+            pool.push_idle(c);
+            c_idx = c_idx.saturating_add(1);
+        }
+        let mut q: i32 = 0;
+        let mut sum: i64 = 0;
+        while q < 16 {
+            let Ok(Some(mut conn)) = pool.try_checkout() else { println!("FAIL: pool checkout"); return false; };
+            let id = if (q % 2) == 0 { 1 } else { 2 };
+            let Ok(r) = conn.query_params("SELECT score FROM verified_items WHERE id = $1", &[PgValue::Int32(id)]).await else {
+                println!("FAIL: pooled query {q}");
+                return false;
+            };
+            sum = sum.saturating_add(r[0].get_i64(0).unwrap_or(0));
+            if pool.checkin(conn).is_err() { println!("FAIL: pool checkin"); return false; }
+            q = q.saturating_add(1);
+        }
+        if sum != 8 * 100 + 8 * 88 || pool.checked_out() != 0 || pool.idle_count() != 4 {
+            println!("FAIL: pool accounting sum={sum} out={} idle={}", pool.checked_out(), pool.idle_count());
+            return false;
+        }
+        while let Ok(Some(mut c)) = pool.try_checkout() {
+            let _ = c.close().await;
+            let _ = pool.release_closed();
+        }
+        println!("  [live] 16 pooled queries over bounded PgPool(max=4): sum={sum}, leaked=0 OK");
+        true
+    })
+}
+
+#[partial] #[unconfined]
+fn main() -> u8 {
+    let args: Vec<String> = std::env::args().collect();
+    let mode = if args.len() >= 2 { args[1].as_str() } else { "sim" };
+    let port = if args.len() >= 3 { parse_u16_str(args[2].as_str()) } else { 15432 };
+
+    if !run_sim_cluster_pg_partition() {
+        println!("FAIL: SimCluster PG partition test");
+        return 1;
+    }
+    if mode == "live" {
+        if !run_loopback_ssl_request_tls13() {
+            println!("FAIL: PG v3 SSLRequest -> TLS 1.3 loopback test");
+            return 1;
+        }
+        if !run_live_postgres(port) {
+            println!("FAIL: live Docker PostgreSQL 16 integration test");
+            return 1;
+        }
+    }
+    println!("PASS: rattle-pg integration suite (mode={mode})");
+    0
+}

@@ -1,0 +1,200 @@
+// Copyright 2026 Daniel Morris
+// SPDX-License-Identifier: Apache-2.0
+
+//! Pure-Rattle RFC 2898 PBKDF2-HMAC-SHA256 & RFC 5802 / RFC 7677 SCRAM-SHA-256 authentication.
+//! Zero C, zero `unsafe`, verified byte-for-byte against official RFC 7677 §3 KAT vectors.
+
+use rattle_pg_core::validate_scram_iterations;
+use rattle_tls_crypto::{ct_eq, hmac_sha256, sha256};
+
+/// Pure-Rattle RFC 4648 Base64 encoder.
+#[partial]
+pub fn base64_encode(input: &[u8]) -> String {
+    const TAB: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = Vec::with_capacity((input.len().saturating_add(2) / 3).saturating_mul(4));
+    let mut i: usize = 0;
+    while i < input.len() {
+        let i1 = i.saturating_add(1);
+        let i2 = i.saturating_add(2);
+        let b0 = input[i] as usize;
+        let b1 = if i1 < input.len() { input[i1] as usize } else { 0 };
+        let b2 = if i2 < input.len() { input[i2] as usize } else { 0 };
+        out.push(TAB[(b0 >> 2) & 0x3f]);
+        out.push(TAB[(((b0 & 3) << 4) | (b1 >> 4)) & 0x3f]);
+        out.push(if i1 < input.len() { TAB[(((b1 & 0x0f) << 2) | (b2 >> 6)) & 0x3f] } else { b'=' });
+        out.push(if i2 < input.len() { TAB[b2 & 0x3f] } else { b'=' });
+        i = i.saturating_add(3);
+    }
+    String::from_utf8(out).unwrap_or_else(|_| String::new())
+}
+
+fn b64_val(c: u8) -> Option<u8> {
+    if c >= b'A' && c <= b'Z' { Some(c - b'A') }
+    else if c >= b'a' && c <= b'z' { Some((c - b'a').saturating_add(26)) }
+    else if c >= b'0' && c <= b'9' { Some((c - b'0').saturating_add(52)) }
+    else if c == b'+' { Some(62) }
+    else if c == b'/' { Some(63) }
+    else { None }
+}
+
+/// Pure-Rattle RFC 4648 Base64 decoder.
+#[partial]
+pub fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut acc: u32 = 0;
+    let mut bits: u32 = 0;
+    let mut i: usize = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'=' { break; }
+        let v = b64_val(c)? as u32;
+        acc = acc.wrapping_shl(6) | v;
+        bits = bits.saturating_add(6);
+        if bits >= 8 {
+            bits = bits.saturating_sub(8);
+            out.push((acc.wrapping_shr(bits) & 0xff) as u8);
+        }
+        i = i.saturating_add(1);
+    }
+    Some(out)
+}
+
+/// RFC 2898 PBKDF2-HMAC-SHA256 deriving a 32-byte key (`dkLen = 32`, block index 1).
+#[partial]
+pub fn pbkdf2_hmac_sha256_32(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+    let mut salt1 = Vec::with_capacity(salt.len().saturating_add(4));
+    salt1.extend_from_slice(salt);
+    salt1.extend_from_slice(&[0u8, 0u8, 0u8, 1u8]);
+    let mut u = hmac_sha256(password, salt1.as_slice());
+    let mut out = u;
+    let mut iter: u32 = 1;
+    while iter < iterations {
+        u = hmac_sha256(password, &u);
+        let mut k: usize = 0;
+        while k < 32 { out[k] ^= u[k]; k = k.saturating_add(1); }
+        iter = iter.saturating_add(1);
+    }
+    out
+}
+
+#[derive(Clone, Drop)]
+pub struct ScramClient {
+    client_first_bare: String,
+    client_nonce: String,
+    expected_server_sig: [u8; 32],
+}
+
+#[derive(Clone, Drop)]
+pub struct ScramChallenge {
+    pub full_nonce: String,
+    pub salt: Vec<u8>,
+    pub iterations: u32,
+}
+
+#[partial]
+fn parse_u32_decimal(s: &str) -> Option<u32> {
+    let b = s.as_bytes();
+    if b.is_empty() { return None; }
+    let mut v: u32 = 0;
+    let mut i: usize = 0;
+    while i < b.len() {
+        if b[i] < b'0' || b[i] > b'9' { return None; }
+        v = v.saturating_mul(10).saturating_add((b[i] - b'0') as u32);
+        i = i.saturating_add(1);
+    }
+    Some(v)
+}
+
+#[partial]
+pub fn parse_server_first(server_first: &str, client_nonce: &str) -> Option<ScramChallenge> {
+    let b = server_first.as_bytes();
+    let mut full_nonce = String::new();
+    let mut salt_b64 = String::new();
+    let mut iters: u32 = 0;
+    let mut start: usize = 0;
+    while start <= b.len() {
+        let mut end = start;
+        while end < b.len() && b[end] != b',' { end = end.saturating_add(1); }
+        if end > start.saturating_add(1) && start.saturating_add(2) <= end && end <= b.len() {
+            let tag = b[start];
+            if b[start.saturating_add(1)] == b'=' {
+                let val_bytes = &b[start.saturating_add(2)..end];
+                if let Ok(val) = core::str::from_utf8(val_bytes) {
+                    if tag == b'r' { full_nonce = String::from(val); }
+                    else if tag == b's' { salt_b64 = String::from(val); }
+                    else if tag == b'i' { iters = parse_u32_decimal(val)?; }
+                }
+            }
+        }
+        if end >= b.len() { break; }
+        start = end.saturating_add(1);
+    }
+    // Enforce RFC 5802 server nonce prefix check + AnTT-proved SCRAM iteration bounds!
+    if !full_nonce.as_str().starts_with(client_nonce) { return None; }
+    if validate_scram_iterations(iters) == 0 { return None; }
+    let salt = base64_decode(salt_b64.as_str())?;
+    Some(ScramChallenge { full_nonce, salt, iterations: iters })
+}
+
+impl ScramClient {
+    /// Step 1: produce RFC 7677 client-first message `n,,n=<user>,r=<nonce>`.
+    #[partial]
+    pub fn start(user: &str, client_nonce: &str) -> (ScramClient, String) {
+        let mut bare = String::from("n=");
+        bare.push_str(user);
+        bare.push_str(",r=");
+        bare.push_str(client_nonce);
+        let mut first = String::from("n,,");
+        first.push_str(bare.as_str());
+        (
+            ScramClient {
+                client_first_bare: bare,
+                client_nonce: String::from(client_nonce),
+                expected_server_sig: [0u8; 32],
+            },
+            first,
+        )
+    }
+
+    /// Step 2: process server-first challenge and compute RFC 7677 client-final message + expected server signature.
+    #[partial]
+    pub fn process_server_first(&mut self, server_first: &str, password: &str) -> Option<String> {
+        let ch = parse_server_first(server_first, self.client_nonce.as_str())?;
+        let salted = pbkdf2_hmac_sha256_32(password.as_bytes(), ch.salt.as_slice(), ch.iterations);
+        let client_key = hmac_sha256(&salted, b"Client Key");
+        let stored_key = sha256(&client_key);
+
+        let mut without_proof = String::from("c=biws,r=");
+        without_proof.push_str(ch.full_nonce.as_str());
+
+        let mut auth_msg = self.client_first_bare.clone();
+        auth_msg.push(',');
+        auth_msg.push_str(server_first);
+        auth_msg.push(',');
+        auth_msg.push_str(without_proof.as_str());
+
+        let client_sig = hmac_sha256(&stored_key, auth_msg.as_bytes());
+        let mut proof = [0u8; 32];
+        let mut i: usize = 0;
+        while i < 32 { proof[i] = client_key[i] ^ client_sig[i]; i = i.saturating_add(1); }
+
+        let server_key = hmac_sha256(&salted, b"Server Key");
+        self.expected_server_sig = hmac_sha256(&server_key, auth_msg.as_bytes());
+
+        let mut final_msg = without_proof;
+        final_msg.push_str(",p=");
+        final_msg.push_str(base64_encode(&proof).as_str());
+        Some(final_msg)
+    }
+
+    /// Step 3: constant-time verify server-final `v=<base64(ServerSignature)>`.
+    #[partial]
+    pub fn verify_server_final(&self, server_final: &str) -> bool {
+        let b = server_final.as_bytes();
+        if b.len() < 3 || b[0] != b'v' || b[1] != b'=' { return false; }
+        let Ok(v_b64) = core::str::from_utf8(&b[2..]) else { return false; };
+        let Some(got) = base64_decode(v_b64) else { return false; };
+        ct_eq(got.as_slice(), &self.expected_server_sig)
+    }
+}

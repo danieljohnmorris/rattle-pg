@@ -1,0 +1,109 @@
+// Copyright 2026 Daniel Morris
+// SPDX-License-Identifier: Apache-2.0
+
+//! RFC 7677 Section 3 SCRAM-SHA-256 Known-Answer Test (KAT) + `rattle_pg_core` wire/FSM unit tests.
+
+use rattle_pg::scram::{ScramClient, base64_decode, base64_encode, pbkdf2_hmac_sha256_32};
+use rattle_pg_core::{
+    EV_AUTH_OK, EV_BEGIN, EV_COMMIT, EV_QUERY, EV_QUERY_ERR, EV_ROLLBACK, EV_STARTUP,
+    S_IN_FAILED_TX, S_READY_IDLE, S_START, count_dollar_placeholders, decode_backend_header,
+    encode_bind, encode_ssl_request, pg_fsm_step, pool_checkin, pool_checkout,
+};
+
+#[partial]
+fn main() -> u8 {
+    // 1. Base64 round-trip on RFC 7677 salt
+    let Some(salt) = base64_decode("W22ZaJ0SNY7soEsUEjb6gQ==") else {
+        println!("FAIL: base64_decode salt");
+        return 1;
+    };
+    if base64_encode(salt.as_slice()) != "W22ZaJ0SNY7soEsUEjb6gQ==" {
+        println!("FAIL: base64_encode round-trip");
+        return 1;
+    }
+
+    // 2. Official RFC 7677 Section 3 SCRAM-SHA-256 handshake vector
+    let (mut cli, c_first) = ScramClient::start("user", "rOprNGfwEbeRWgbNEkqO");
+    if c_first != "n,,n=user,r=rOprNGfwEbeRWgbNEkqO" {
+        println!("FAIL: client-first mismatch: {c_first}");
+        return 1;
+    }
+    let s_first = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096";
+    let Some(c_final) = cli.process_server_first(s_first, "pencil") else {
+        println!("FAIL: process_server_first returned None");
+        return 1;
+    };
+    let expected_final = "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=";
+    if c_final != expected_final {
+        println!("FAIL: RFC 7677 client-final mismatch:\n  got: {c_final}\n  exp: {expected_final}");
+        return 1;
+    }
+    if !cli.verify_server_final("v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=") {
+        println!("FAIL: RFC 7677 server-final valid signature rejected");
+        return 1;
+    }
+    if cli.verify_server_final("v=7rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=") {
+        println!("FAIL: tampered SCRAM server-final accepted!");
+        return 1;
+    }
+
+    // 3. Reject weak SCRAM iterations (< 4096) & nonce mismatch
+    let (mut cli_weak, _) = ScramClient::start("user", "abc");
+    if cli_weak.process_server_first("r=abcXYZ,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=100", "pencil").is_some() {
+        println!("FAIL: weak SCRAM iterations accepted");
+        return 1;
+    }
+    let (mut cli_bad_nonce, _) = ScramClient::start("user", "abc");
+    if cli_bad_nonce.process_server_first("r=WRONG,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096", "pencil").is_some() {
+        println!("FAIL: mismatched SCRAM server nonce accepted");
+        return 1;
+    }
+
+    // 4. Proved PG v3 FSM + SQL placeholder binding + pool accounting sanity
+    let s0 = pg_fsm_step(S_START, EV_QUERY);
+    let s1 = pg_fsm_step(S_START, EV_STARTUP);
+    let s2 = pg_fsm_step(s1.next_state, EV_AUTH_OK);
+    let s3 = pg_fsm_step(s2.next_state, EV_BEGIN);
+    let s4 = pg_fsm_step(s3.next_state, EV_QUERY_ERR);
+    let s5 = pg_fsm_step(s4.next_state, EV_COMMIT);
+    let s6 = pg_fsm_step(s4.next_state, EV_ROLLBACK);
+    if s0.ok != 0 || s4.next_state != S_IN_FAILED_TX || s5.ok != 0 || s6.ok != 1 || s6.next_state != S_READY_IDLE {
+        println!("FAIL: PG FSM check");
+        return 1;
+    }
+    if count_dollar_placeholders("SELECT * FROM users WHERE id = $1 AND role = $2") != 2 {
+        println!("FAIL: count_dollar_placeholders");
+        return 1;
+    }
+    let one_param: Vec<Option<Vec<u8>>> = vec![Some(b"42".to_vec())];
+    if encode_bind("", "", 2, one_param.as_slice()).is_some() {
+        println!("FAIL: param count mismatch was not rejected");
+        return 1;
+    }
+    let ssl = encode_ssl_request();
+    if ssl.len() != 8 || ssl[4] != 0x04 || ssl[5] != 0xd2 || ssl[6] != 0x16 || ssl[7] != 0x2f {
+        println!("FAIL: encode_ssl_request");
+        return 1;
+    }
+    if decode_backend_header(&[b'Z', 0, 0, 0, 3]).is_some() {
+        println!("FAIL: underflow PG header length accepted");
+        return 1;
+    }
+    let p1 = pool_checkout(0, 1);
+    let p2 = pool_checkout(p1.next_checked_out, 1);
+    let p3 = pool_checkin(p1.next_checked_out);
+    let p4 = pool_checkin(0);
+    if p1.ok != 1 || p2.ok != 0 || p3.ok != 1 || p3.next_checked_out != 0 || p4.ok != 0 {
+        println!("FAIL: pool accounting");
+        return 1;
+    }
+
+    let dk = pbkdf2_hmac_sha256_32(b"password", b"salt", 1);
+    if dk[0] != 0x12 || dk[1] != 0x0f || dk[2] != 0xb6 || dk[3] != 0xcf {
+        println!("FAIL: PBKDF2-HMAC-SHA256 RFC 6070 vector 1");
+        return 1;
+    }
+
+    println!("PASS: RFC 7677 SCRAM-SHA-256 KAT + RFC 6070 PBKDF2 + rattle_pg_core FSM/wire/pool (100% exact)");
+    0
+}

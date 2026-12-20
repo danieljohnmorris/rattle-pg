@@ -1,0 +1,26 @@
+// Copyright 2026 Daniel Morris
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle_pg_core` — Zero-OS-dependency, `#![total]` AnTT-verified PostgreSQL Wire Protocol v3.0
+//! FSM, parameter-binding safety, pool accounting, and zero-`unsafe` wire codec.
+
+pub mod fsm;
+pub mod wire;
+
+pub use fsm::{
+    EV_AUTH_OK, EV_BEGIN, EV_CLOSE, EV_COMMIT, EV_QUERY, EV_QUERY_DONE, EV_QUERY_ERR, EV_ROLLBACK,
+    EV_STARTUP, MAX_PG_MSG_LEN, MAX_PG_PARAMS, MAX_SCRAM_ITERS, MIN_PG_MSG_LEN, MIN_SCRAM_ITERS,
+    PgFsmStep, PoolStep, S_AUTH, S_CLOSED, S_IN_FAILED_TX, S_IN_QUERY, S_IN_TX, S_READY_IDLE,
+    S_START, pg_fsm_step, pool_checkin, pool_checkout, validate_bind_params, validate_pg_msg_len,
+    validate_scram_iterations,
+};
+pub use wire::{
+    AUTH_CLEARTEXT, AUTH_OK, AUTH_SASL, AUTH_SASL_CONTINUE, AUTH_SASL_FINAL, MSG_AUTH,
+    MSG_BACKEND_KEY, MSG_BIND_COMPLETE, MSG_CMD_COMPLETE, MSG_DATA_ROW, MSG_EMPTY_QUERY, MSG_ERROR,
+    MSG_NO_DATA, MSG_NOTICE, MSG_PARAM_STATUS, MSG_PARSE_COMPLETE, MSG_READY_FOR_QUERY,
+    MSG_ROW_DESC, count_dollar_placeholders, decode_backend_header, decode_data_row,
+    decode_error_message, decode_row_description, encode_bind, encode_describe_portal,
+    encode_execute, encode_parse, encode_password, encode_sasl_initial, encode_sasl_response,
+    encode_simple_query, encode_ssl_request, encode_startup, encode_sync, encode_terminate,
+    rd_i32_be, rd_u16_be, rd_u32_be,
+};

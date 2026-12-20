@@ -1,0 +1,142 @@
+// Copyright 2026 Daniel Morris
+// SPDX-License-Identifier: Apache-2.0
+
+//! Pure `#![total]` AnTT-verified PostgreSQL Wire Protocol v3.0 safety laws (`0 axioms`, `0 holes`),
+//! called directly by `rattle_pg` during auth, extended-query binding, transactions, and pooling.
+
+// PG v3 connection & transaction FSM states (0..=6)
+pub const S_START: u8 = 0;
+pub const S_AUTH: u8 = 1;
+pub const S_READY_IDLE: u8 = 2;
+pub const S_IN_QUERY: u8 = 3;
+pub const S_IN_TX: u8 = 4;
+pub const S_IN_FAILED_TX: u8 = 5;
+pub const S_CLOSED: u8 = 6;
+
+// PG v3 FSM events (0..=8)
+pub const EV_STARTUP: u8 = 0;
+pub const EV_AUTH_OK: u8 = 1;
+pub const EV_QUERY: u8 = 2;
+pub const EV_QUERY_DONE: u8 = 3;
+pub const EV_QUERY_ERR: u8 = 4;
+pub const EV_BEGIN: u8 = 5;
+pub const EV_COMMIT: u8 = 6;
+pub const EV_ROLLBACK: u8 = 7;
+pub const EV_CLOSE: u8 = 8;
+
+pub const MAX_PG_PARAMS: u32 = 65_535;
+pub const MIN_SCRAM_ITERS: u32 = 4_096;
+pub const MAX_SCRAM_ITERS: u32 = 1_000_000;
+pub const MIN_PG_MSG_LEN: u32 = 4;
+pub const MAX_PG_MSG_LEN: u32 = 16_777_216;
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct PgFsmStep {
+    pub next_state: u8,
+    pub ok: u8,
+}
+
+/// Proved PG v3 connection & transaction FSM:
+///   - Zero queries before `AuthOk` (`S_START`, `S_AUTH` reject `EV_QUERY`).
+///   - `S_IN_FAILED_TX` strictly rejects `EV_QUERY` & `EV_COMMIT` until `EV_ROLLBACK`.
+///   - `S_CLOSED` is strictly absorbing.
+pub fn pg_fsm_step(state: u8, event: u8) -> PgFsmStep
+    requires valid { (state ≤ 6) × (event ≤ 8) }
+    ensures bounded { (result.next_state ≤ 6) × (result.ok ≤ 1) }
+    ensures closed_terminal { (state ≡ 6) → (result.next_state ≡ 6) × (result.ok ≡ 0) }
+    ensures no_query_pre_auth { (state < 2) × (event ≡ 2) → (result.ok ≡ 0) }
+    ensures failed_tx_blocks_query { (state ≡ 5) × (event ≡ 2) → (result.ok ≡ 0) × (result.next_state ≡ 5) }
+    ensures failed_tx_blocks_commit { (state ≡ 5) × (event ≡ 6) → (result.ok ≡ 0) × (result.next_state ≡ 5) }
+    ensures rollback_recovers { (state ≡ 5) × (event ≡ 7) → (result.ok ≡ 1) × (result.next_state ≡ 2) }
+{
+    if state == S_CLOSED {
+        PgFsmStep { next_state: S_CLOSED, ok: 0 }
+    } else if event == EV_CLOSE {
+        PgFsmStep { next_state: S_CLOSED, ok: 1 }
+    } else if state == S_START && event == EV_STARTUP {
+        PgFsmStep { next_state: S_AUTH, ok: 1 }
+    } else if state == S_AUTH && event == EV_AUTH_OK {
+        PgFsmStep { next_state: S_READY_IDLE, ok: 1 }
+    } else if state == S_READY_IDLE && event == EV_QUERY {
+        PgFsmStep { next_state: S_IN_QUERY, ok: 1 }
+    } else if state == S_READY_IDLE && event == EV_BEGIN {
+        PgFsmStep { next_state: S_IN_TX, ok: 1 }
+    } else if state == S_IN_QUERY && event == EV_QUERY_DONE {
+        PgFsmStep { next_state: S_READY_IDLE, ok: 1 }
+    } else if state == S_IN_QUERY && event == EV_QUERY_ERR {
+        PgFsmStep { next_state: S_READY_IDLE, ok: 1 }
+    } else if state == S_IN_TX && event == EV_QUERY {
+        PgFsmStep { next_state: S_IN_TX, ok: 1 }
+    } else if state == S_IN_TX && event == EV_QUERY_DONE {
+        PgFsmStep { next_state: S_IN_TX, ok: 1 }
+    } else if state == S_IN_TX && event == EV_QUERY_ERR {
+        PgFsmStep { next_state: S_IN_FAILED_TX, ok: 1 }
+    } else if state == S_IN_TX && event == EV_COMMIT {
+        PgFsmStep { next_state: S_READY_IDLE, ok: 1 }
+    } else if state == S_IN_TX && event == EV_ROLLBACK {
+        PgFsmStep { next_state: S_READY_IDLE, ok: 1 }
+    } else if state == S_IN_FAILED_TX && event == EV_ROLLBACK {
+        PgFsmStep { next_state: S_READY_IDLE, ok: 1 }
+    } else {
+        PgFsmStep { next_state: state, ok: 0 }
+    }
+}
+
+/// Proved extended-query parameter binding check: parameter count MUST exactly match SQL
+/// `$1..$N` placeholders and stay within PG v3's 16-bit parameter count limit (`<= 65535`).
+pub fn validate_bind_params(sql_placeholders: u32, bound_params: u32) -> u8
+    ensures is_bool { result ≤ 1 }
+    ensures exact_match { (result ≡ 1) ↔ ((sql_placeholders ≡ bound_params) × (bound_params ≤ 65535)) }
+{
+    if sql_placeholders == bound_params && bound_params <= MAX_PG_PARAMS { 1 } else { 0 }
+}
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct PoolStep {
+    pub next_checked_out: u32,
+    pub ok: u8,
+}
+
+/// Proved connection pool checkout accounting: never exceeds `max_conns`.
+pub fn pool_checkout(checked_out: u32, max_conns: u32) -> PoolStep
+    requires valid { checked_out ≤ max_conns }
+    ensures is_bool { result.ok ≤ 1 }
+    ensures never_exceeds { result.next_checked_out ≤ max_conns }
+    ensures grants_when_free { (checked_out < max_conns) → (result.ok ≡ 1) × (result.next_checked_out ≡ checked_out + 1) }
+    ensures rejects_when_full { (checked_out ≡ max_conns) → (result.ok ≡ 0) × (result.next_checked_out ≡ checked_out) }
+{
+    if checked_out < max_conns {
+        PoolStep { next_checked_out: checked_out + 1, ok: 1 }
+    } else {
+        PoolStep { next_checked_out: checked_out, ok: 0 }
+    }
+}
+
+/// Proved connection pool return accounting: strictly forbids underflow / double-return.
+pub fn pool_checkin(checked_out: u32) -> PoolStep
+    ensures is_bool { result.ok ≤ 1 }
+    ensures forbids_underflow { (checked_out ≡ 0) → (result.ok ≡ 0) × (result.next_checked_out ≡ 0) }
+    ensures returns_one { (checked_out > 0) → (result.ok ≡ 1) × (result.next_checked_out ≡ checked_out - 1) }
+{
+    if checked_out == 0 {
+        PoolStep { next_checked_out: 0, ok: 0 }
+    } else {
+        PoolStep { next_checked_out: checked_out - 1, ok: 1 }
+    }
+}
+
+/// Proved RFC 7677 SCRAM-SHA-256 iteration bounds (`4096 <= iters <= 1_000_000`).
+pub fn validate_scram_iterations(iters: u32) -> u8
+    ensures is_bool { result ≤ 1 }
+    ensures exact_bounds { (result ≡ 1) ↔ ((iters ≥ 4096) × (iters ≤ 1000000)) }
+{
+    if iters >= MIN_SCRAM_ITERS && iters <= MAX_SCRAM_ITERS { 1 } else { 0 }
+}
+
+/// Proved PG v3 frame length bounds (`4 <= len <= 16_777_216`) preventing underflow and OOM.
+pub fn validate_pg_msg_len(len: u32) -> u8
+    ensures is_bool { result ≤ 1 }
+    ensures exact_bounds { (result ≡ 1) ↔ ((len ≥ 4) × (len ≤ 16777216)) }
+{
+    if len >= MIN_PG_MSG_LEN && len <= MAX_PG_MSG_LEN { 1 } else { 0 }
+}

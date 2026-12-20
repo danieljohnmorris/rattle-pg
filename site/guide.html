@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Guide &amp; Interop — rattle-pg v0.1.0</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Newsreader:opsz,wght@6..72,500;6..72,600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="stack-bar">
+    <div class="stack-bar-inner">
+      <span class="stack-brand">Rattle Verified Stack</span>
+      <nav class="stack-links">
+        <a href="https://danieljohnmorris.github.io/rattle-async/">rattle-async</a>
+        <a href="https://danieljohnmorris.github.io/rattle-cli/">rattle-cli</a>
+        <a href="https://danieljohnmorris.github.io/rattle-tls/">rattle-tls</a>
+        <a href="https://danieljohnmorris.github.io/rattle-h2/">rattle-h2</a>
+        <a href="https://danieljohnmorris.github.io/rattle-pg/" class="active">rattle-pg</a>
+        <a href="https://danieljohnmorris.github.io/rattle-web/">rattle-web</a>
+        <a href="https://danieljohnmorris.github.io/rattle-sqlite/">rattle-sqlite</a>
+        <a href="https://danieljohnmorris.github.io/rattle-prop/">rattle-prop</a>
+      </nav>
+    </div>
+  </div>
+  <header class="site-header">
+    <div class="header-inner">
+      <a class="logo" href="index.html"><span>rattle-pg</span><span class="logo-ver">v0.1.0</span></a>
+      <nav class="nav-links">
+        <a href="index.html">Overview</a>
+        <a href="guide.html" class="current">Guide &amp; Interop</a>
+        <a href="proofs.html">AnTT Proofs</a>
+        <a href="https://github.com/danieljohnmorris/rattle-pg" class="nav-cta">GitHub</a>
+      </nav>
+    </div>
+  </header>
+  <main class="container" style="padding: 3rem 0 4rem;">
+    <h1>Guide &amp; Live PostgreSQL 16 Interop</h1>
+    <p class="lead"><code>rattle-pg</code> speaks PostgreSQL Wire Protocol v3.0 directly over any <code>AsyncRead + AsyncWrite</code> stream without <code>libpq</code> or C FFI.</p>
+    <h2>1. Live Docker PostgreSQL 16 Suite</h2>
+    <pre>bash scripts/test_postgres_docker.sh</pre>
+    <p>Spins up an ephemeral <code>postgres:16-alpine</code> configured with <code>--auth-host=scram-sha-256</code> and executes SCRAM-SHA-256 authentication, <code>CREATE TABLE</code>, parameterized <code>INSERT</code>/<code>UPDATE</code>/<code>SELECT</code> (including SQL-injection strings bound verbatim), <code>BEGIN</code>/<code>COMMIT</code>, deliberate duplicate-PK failure -> <code>S_IN_FAILED_TX</code> rejection -> <code>ROLLBACK</code> recovery, and 16 pooled queries over bounded <code>PgPool(max=4)</code>.</p>
+    <h2>2. Deterministic SimCluster SSLRequest TLS 1.3</h2>
+    <p>Because <code>PgClient&lt;S&gt;</code> is generic over <code>AsyncRead + AsyncWrite</code>, it upgrades <code>SimTcpStream</code> sockets via <code>SSLRequest</code> -> <code>rattle_tls::TlsStream</code> and survives simulated network partitions and heals in milliseconds with zero wall-clock sleeps.</p>
+  </main>
+  <footer class="site-footer">
+    <div class="container"><span>rattle-pg v0.1.0 · Apache-2.0</span><a href="index.html">Back to overview</a></div>
+  </footer>
+  <script src="app.js"></script>
+</body>
+</html>
