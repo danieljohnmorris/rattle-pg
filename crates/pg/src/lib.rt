@@ -10,3 +10,46 @@ pub mod scram;
 pub use client::{PgClient, PgError, PgPool, PgRow, PgValue};
 pub use rattle_pg_core as core;
 pub use scram::{ScramChallenge, ScramClient, base64_decode, base64_encode, pbkdf2_hmac_sha256_32};
+
+#[test]
+fn test_pg_scram_rfc7677_vector() {
+    let (mut client, first) = ScramClient::start("user", "rOprNGfwEbeRWgbNEkqO");
+    assert_eq!(first, "n,,n=user,r=rOprNGfwEbeRWgbNEkqO");
+    let server_first = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096";
+    let final_msg = client.process_server_first(server_first, "pencil").unwrap();
+    assert_eq!(
+        final_msg,
+        "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
+    );
+    assert!(client.verify_server_final("v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="));
+    assert!(!client.verify_server_final("v=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="));
+}
+
+#[test]
+fn test_pg_base64_roundtrip() {
+    let raw = b"rattle-pg-scram-test";
+    let enc = base64_encode(raw);
+    let dec = base64_decode(enc.as_str()).unwrap();
+    assert_eq!(dec.as_slice(), raw);
+}
+
+#[test]
+fn test_pg_scram_rejects_bad_nonce_prefix() {
+    let (mut client, _) = ScramClient::start("user", "EXPECTED_PREFIX");
+    let bad = "r=WRONG_PREFIX12345,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096";
+    assert!(client.process_server_first(bad, "pencil").is_none());
+}
+
+#[test]
+fn test_pg_scram_rejects_zero_iterations() {
+    let (mut client, _) = ScramClient::start("user", "abc");
+    let bad = "r=abcdef,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=0";
+    assert!(client.process_server_first(bad, "pencil").is_none());
+}
+
+#[test]
+fn test_pg_value_variants() {
+    assert_eq!(PgValue::Null, PgValue::Null);
+    assert_eq!(PgValue::Int64(42), PgValue::Int64(42));
+    assert_ne!(PgValue::Bool(true), PgValue::Bool(false));
+}

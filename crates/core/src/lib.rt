@@ -24,3 +24,73 @@ pub use wire::{
     encode_simple_query, encode_ssl_request, encode_startup, encode_sync, encode_terminate,
     rd_i32_be, rd_u16_be, rd_u32_be,
 };
+
+#[test]
+fn test_pg_fsm_lifecycle() {
+    let s1 = pg_fsm_step(S_START, EV_STARTUP);
+    assert_eq!(s1.ok, 1);
+    assert_eq!(s1.next_state, S_AUTH);
+    let s2 = pg_fsm_step(S_AUTH, EV_AUTH_OK);
+    assert_eq!(s2.ok, 1);
+    assert_eq!(s2.next_state, S_READY_IDLE);
+    let s3 = pg_fsm_step(S_READY_IDLE, EV_BEGIN);
+    assert_eq!(s3.ok, 1);
+    assert_eq!(s3.next_state, S_IN_TX);
+    let s4 = pg_fsm_step(S_IN_TX, EV_COMMIT);
+    assert_eq!(s4.ok, 1);
+    assert_eq!(s4.next_state, S_READY_IDLE);
+}
+
+#[test]
+fn test_pg_validate_bounds() {
+    assert_eq!(validate_pg_msg_len(4), 1);
+    assert_eq!(validate_pg_msg_len(3), 0);
+    assert_eq!(validate_scram_iterations(4096), 1);
+    assert_eq!(validate_scram_iterations(0), 0);
+    assert_eq!(validate_bind_params(2, 2), 1);
+    assert_eq!(validate_bind_params(2, 1), 0);
+}
+
+#[test]
+fn test_pg_pool_accounting() {
+    let p1 = pool_checkout(0, 4);
+    assert_eq!(p1.ok, 1);
+    assert_eq!(p1.next_checked_out, 1);
+    let p2 = pool_checkout(4, 4);
+    assert_eq!(p2.ok, 0);
+    let p3 = pool_checkin(2);
+    assert_eq!(p3.ok, 1);
+    assert_eq!(p3.next_checked_out, 1);
+}
+
+#[test]
+fn test_pg_wire_encode_startup_query_bind() {
+    let ssl = encode_ssl_request();
+    assert_eq!(ssl.len(), 8);
+    let st = encode_startup("postgres", "postgres");
+    assert!(st.len() >= 12);
+    let q = encode_simple_query("SELECT 1");
+    assert!(q.len() >= 5);
+    assert_eq!(q[0], b'Q');
+    let b = encode_bind("", "", 2, &[Some(vec![b'4', b'2']), None]).unwrap();
+    assert!(b.len() >= 5);
+    assert_eq!(b[0], b'B');
+    assert_eq!(encode_sync(), [b'S', 0, 0, 0, 4]);
+    assert_eq!(encode_terminate(), [b'X', 0, 0, 0, 4]);
+}
+
+#[test]
+fn test_pg_wire_decode_row_and_error() {
+    let mut rd = vec![0u8, 1, b'i', b'd', 0];
+    let mut k: usize = 0;
+    while k < 18 { rd.push(0); k = k.saturating_add(1); }
+    let cols = decode_row_description(rd.as_slice()).unwrap();
+    assert_eq!(cols.len(), 1);
+    assert_eq!(cols[0], "id");
+    let dr = [0u8, 2, 0, 0, 0, 2, b'4', b'2', 0xff, 0xff, 0xff, 0xff];
+    let vals = decode_data_row(&dr).unwrap();
+    assert_eq!(vals.len(), 2);
+    let er = b"SERROR\0Mboom\0\0";
+    let em = decode_error_message(er);
+    assert!(em.contains("boom"));
+}

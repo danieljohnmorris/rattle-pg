@@ -76,7 +76,7 @@ pub enum PgValue {
 fn i64_to_ascii(v: i64) -> Vec<u8> {
     if v == 0 { return vec![b'0']; }
     let neg = v < 0;
-    let mut u: u64 = if neg { (0i64.wrapping_sub(v)) as u64 } else { v as u64 };
+    let mut u: u64 = if v == i64::MIN { 9_223_372_036_854_775_808u64 } else if neg { (-v) as u64 } else { v as u64 };
     let mut digits: Vec<u8> = Vec::with_capacity(24);
     while u > 0 {
         digits.push(b'0'.saturating_add((u % 10) as u8));
@@ -151,7 +151,7 @@ impl<S: AsyncRead + AsyncWrite + Drop> PgClient<S> {
     pub fn fsm_state(&self) -> u8 { self.fsm_state }
 
     /// Upgrade a raw stream via PG v3 `SSLRequest` -> `rattle-tls` TLS 1.3, then authenticate!
-    #[partial]
+    #[partial] #[unconfined]
     pub async fn connect_tls(
         stream: S,
         tls_cfg: ClientConfig,
@@ -181,6 +181,7 @@ impl<S: AsyncRead + AsyncWrite + Drop> PgClient<S> {
                     rattle_tls::TlsError::AlertReceived(_) => 8,
                     rattle_tls::TlsError::SequenceOverflow => 9,
                     rattle_tls::TlsError::Closed => 10,
+                    _ => 11,
                 };
                 return Err(PgError::TlsFailed(code));
             }
@@ -214,6 +215,7 @@ impl<S: AsyncRead + AsyncWrite + Drop> PgClient<S> {
             if tag == MSG_AUTH {
                 let code = rd_u32_be(payload.as_slice(), 0).unwrap_or(99);
                 if code == AUTH_OK {
+                    if cli.fsm_state > 6 { return Err(PgError::InvalidState); }
                     let st2 = pg_fsm_step(cli.fsm_state, EV_AUTH_OK);
                     if st2.ok == 0 { return Err(PgError::InvalidState); }
                     cli.fsm_state = st2.next_state;

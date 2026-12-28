@@ -1,0 +1,26 @@
+// Copyright 2026 Daniel Morris
+// SPDX-License-Identifier: Apache-2.0
+use rattle_pg_core::{validate_bind_params, validate_pg_msg_len, validate_scram_iterations};
+use std::time::Instant;
+
+#[partial]
+#[unconfined]
+fn main() {
+    let n: u64 = 100_000;
+    let mut acc: u64 = 0;
+    let t0 = Instant::now();
+    let mut i: u64 = 0;
+    while i < n {
+        let a = validate_pg_msg_len(64 + ((i & 255) as u32));
+        let b = validate_scram_iterations(4096);
+        let c = validate_bind_params(2, 2);
+        assert_eq!(a, 1);
+        assert_eq!(b, 1);
+        assert_eq!(c, 1);
+        acc = acc.wrapping_add((a + b + c) as u64);
+        i = i.saturating_add(1);
+    }
+    let ns = (t0.elapsed().as_nanos() as u64) / n;
+    println!("BENCH pg_core_validate_laws {}", if ns == 0 { 1 } else { ns });
+    if acc == 0xdead_beef_cafe_babe { println!("{}", acc); }
+}
