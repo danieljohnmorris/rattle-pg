@@ -1,27 +1,26 @@
 // Copyright 2026 Daniel Morris
 // SPDX-License-Identifier: Apache-2.0
-use rattle_pg::{base64_decode, base64_encode};
+use rattle_pg::PgRow;
 use std::time::Instant;
 
 #[partial]
 #[unconfined]
 fn main() {
-    let n: u64 = 50_000;
-    let raw = b"rattle-pg-scram-sha256-nonce-01234567";
+    let row = PgRow {
+        columns: vec![String::from("id"), String::from("kind")],
+        fields: vec![Some(vec![b'1']), Some(vec![b'o', b'k'])],
+    };
+    let n: u64 = 100_000;
     let mut acc: u64 = 0;
     let t0 = Instant::now();
     let mut i: u64 = 0;
     while i < n {
-        let enc = base64_encode(raw);
-        let dec = match base64_decode(enc.as_str()) {
-            Some(v) => v,
-            None => panic!("base64_decode failed"),
-        };
-        assert_eq!(dec.len(), raw.len());
-        acc = acc.wrapping_add(dec[0] as u64);
+        let len = row.len();
+        assert_eq!(len, 2);
+        acc = acc.wrapping_add(len as u64);
         i = i.saturating_add(1);
     }
     let ns = (t0.elapsed().as_nanos() as u64) / n;
-    println!("BENCH pg_base64_roundtrip {}", if ns == 0 { 1 } else { ns });
+    println!("BENCH pg_row_len {}", if ns == 0 { 1 } else { ns });
     if acc == 0xdead_beef_cafe_babe { println!("{}", acc); }
 }

@@ -106,7 +106,10 @@ pub struct PgRow {
 }
 
 impl PgRow {
-    pub fn len(&self) -> usize { self.fields.len() }
+    #[total]
+    pub fn len(&self) -> usize
+        ensures exact { result ≡ length self.now.fields }
+    { self.fields.len() }
 
     pub fn get_str(&self, idx: usize) -> Option<&str> {
         if idx >= self.fields.len() { return None; }
@@ -148,7 +151,10 @@ pub struct PgClient<S> {
 }
 
 impl<S: AsyncRead + AsyncWrite + Drop> PgClient<S> {
-    pub fn fsm_state(&self) -> u8 { self.fsm_state }
+    #[total]
+    pub fn fsm_state(&self) -> u8
+        ensures exact { result ≡ self.now.fsm_state }
+    { self.fsm_state }
 
     /// Upgrade a raw stream via PG v3 `SSLRequest` -> `rattle-tls` TLS 1.3, then authenticate!
     #[partial] #[unconfined]
@@ -432,13 +438,27 @@ pub struct PgPool<S> {
 }
 
 impl<S: AsyncRead + AsyncWrite + Drop> PgPool<S> {
-    pub fn new(max_conns: u32) -> PgPool<S> {
+    #[total]
+    pub fn new(max_conns: u32) -> PgPool<S>
+        ensures exact { (result.max_conns ≡ max_conns) × (result.checked_out ≡ 0) }
+    {
         PgPool { max_conns, checked_out: 0, idle: Vec::new() }
     }
 
-    pub fn max_conns(&self) -> u32 { self.max_conns }
-    pub fn checked_out(&self) -> u32 { self.checked_out }
-    pub fn idle_count(&self) -> usize { self.idle.len() }
+    #[total]
+    pub fn max_conns(&self) -> u32
+        ensures exact { result ≡ self.now.max_conns }
+    { self.max_conns }
+
+    #[total]
+    pub fn checked_out(&self) -> u32
+        ensures exact { result ≡ self.now.checked_out }
+    { self.checked_out }
+
+    #[total]
+    pub fn idle_count(&self) -> usize
+        ensures exact { result ≡ length self.now.idle }
+    { self.idle.len() }
 
     pub fn push_idle(&mut self, conn: PgClient<S>) { self.idle.push(conn); }
 
