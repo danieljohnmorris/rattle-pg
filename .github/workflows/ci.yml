@@ -20,3 +20,107 @@ jobs:
         run: |
           python3 -m py_compile scripts/build.py scripts/prove.py scripts/ci_check.py
           bash -n scripts/test_postgres_docker.sh
+
+  postgres-17-integration:
+    name: PostgreSQL 17 SCRAM-SHA-256 & SQL Contract Test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: rattle_test_pw
+          POSTGRES_DB: postgres
+          POSTGRES_INITDB_ARGS: --auth=scram-sha-256
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d postgres"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - name: Verify schema DDL, rollback, and FOR UPDATE SKIP LOCKED on PG 17
+        env:
+          PGPASSWORD: rattle_test_pw
+        run: |
+          psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -v ON_ERROR_STOP=1 <<'SQL'
+          SELECT version();
+          CREATE TABLE IF NOT EXISTS _rattle_migrations (
+              version BIGINT PRIMARY KEY,
+              name TEXT NOT NULL,
+              checksum BIGINT NOT NULL,
+              applied_at_ns BIGINT NOT NULL
+          );
+          INSERT INTO _rattle_migrations VALUES (1, 'init_jobs', 123456789, 1000);
+
+          CREATE TABLE IF NOT EXISTS rattle_jobs (
+              id BIGSERIAL PRIMARY KEY,
+              kind TEXT NOT NULL,
+              queue TEXT NOT NULL DEFAULT 'default',
+              args_json TEXT NOT NULL,
+              state TEXT NOT NULL DEFAULT 'available',
+              priority INTEGER NOT NULL DEFAULT 0,
+              attempt INTEGER NOT NULL DEFAULT 0,
+              max_attempts INTEGER NOT NULL DEFAULT 25,
+              claim_generation BIGINT NOT NULL DEFAULT 0,
+              snooze_count INTEGER NOT NULL DEFAULT 0,
+              scheduled_at_ns BIGINT NOT NULL,
+              created_at_ns BIGINT NOT NULL,
+              lease_until_ns BIGINT,
+              worker_id TEXT,
+              unique_key BIGINT,
+              unique_until_ns BIGINT,
+              last_error TEXT
+          );
+          CREATE INDEX IF NOT EXISTS idx_rattle_jobs_claim
+              ON rattle_jobs (queue, priority, scheduled_at_ns, id)
+              WHERE state IN ('available', 'scheduled', 'retryable');
+          CREATE TABLE IF NOT EXISTS rattle_jobs_cron_ticks (
+              name TEXT NOT NULL,
+              fire_at_ns BIGINT NOT NULL,
+              PRIMARY KEY (name, fire_at_ns)
+          );
+
+          BEGIN;
+          INSERT INTO rattle_jobs (kind, queue, args_json, state, priority, max_attempts, scheduled_at_ns, created_at_ns, unique_key)
+          VALUES ('ghost', 'default', '{}', 'available', 1, 5, 100, 100, NULL);
+          ROLLBACK;
+
+          BEGIN;
+          INSERT INTO rattle_jobs (kind, queue, args_json, state, priority, max_attempts, scheduled_at_ns, created_at_ns, unique_key)
+          VALUES ('low_prio', 'default', '{"n":1}', 'available', 10, 5, 100, 100, NULL);
+          INSERT INTO rattle_jobs (kind, queue, args_json, state, priority, max_attempts, scheduled_at_ns, created_at_ns, unique_key)
+          VALUES ('high_prio', 'default', '{"n":2}', 'available', 1, 5, 100, 100, NULL);
+          COMMIT;
+
+          WITH picked AS (
+              SELECT id FROM rattle_jobs
+              WHERE queue = 'default'
+                AND state IN ('available', 'scheduled', 'retryable')
+                AND scheduled_at_ns <= 1000
+              ORDER BY priority ASC, scheduled_at_ns ASC, id ASC
+              LIMIT 1
+              FOR UPDATE SKIP LOCKED
+          )
+          UPDATE rattle_jobs AS j
+          SET state = 'running',
+              attempt = j.attempt + 1,
+              claim_generation = j.claim_generation + 1,
+              worker_id = 'w1',
+              lease_until_ns = 5000
+          FROM picked
+          WHERE j.id = picked.id
+          RETURNING j.id, j.kind, j.attempt, j.claim_generation;
+
+          DO $$
+          BEGIN
+              IF (SELECT count(*) FROM rattle_jobs) <> 2 THEN
+                  RAISE EXCEPTION 'expected 2 jobs';
+              END IF;
+              IF (SELECT count(*) FROM rattle_jobs WHERE kind = 'ghost') <> 0 THEN
+                  RAISE EXCEPTION 'ghost job survived rollback';
+              END IF;
+          END $$;
+          SQL
