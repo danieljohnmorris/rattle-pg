@@ -1,0 +1,66 @@
+-- Copyright 2026 Daniel Morris
+-- SPDX-License-Identifier: Apache-2.0
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use cond, eqb
+
+-- Exact PG v3 connection & transaction FSM transition function (states 0..=6, events 0..=8).
+-- Returns encoded pair: next_state * 2 + ok.
+abbrev pub pg_fsm_code : ℕ → ℕ → ℕ
+pg_fsm_code state event =
+    cond (eqb state 6) 12
+        (cond (eqb event 8) 13
+            (cond (eqb state 0) (cond (eqb event 0) 3 0)
+                (cond (eqb state 1) (cond (eqb event 1) 5 2)
+                    (cond (eqb state 2)
+                        (cond (eqb event 2) 7 (cond (eqb event 5) 9 4))
+                        (cond (eqb state 3)
+                            (cond (eqb event 3) 5 (cond (eqb event 4) 5 6))
+                            (cond (eqb state 4)
+                                (cond (eqb event 2) 9
+                                    (cond (eqb event 3) 9
+                                        (cond (eqb event 4) 11
+                                            (cond (eqb event 6) 5
+                                                (cond (eqb event 7) 5 8)))))
+                                (cond (eqb state 5)
+                                    (cond (eqb event 7) 5 10)
+                                    (state))))))))
+
+abbrev pub pg_fsm_next : ℕ → ℕ → ℕ
+pg_fsm_next state event =
+    cond (eqb state 6) 6
+        (cond (eqb event 8) 6
+            (cond (eqb state 0) (cond (eqb event 0) 1 0)
+                (cond (eqb state 1) (cond (eqb event 1) 2 1)
+                    (cond (eqb state 2)
+                        (cond (eqb event 2) 3 (cond (eqb event 5) 4 2))
+                        (cond (eqb state 3)
+                            (cond (eqb event 3) 2 (cond (eqb event 4) 2 3))
+                            (cond (eqb state 4)
+                                (cond (eqb event 2) 4
+                                    (cond (eqb event 3) 4
+                                        (cond (eqb event 4) 5
+                                            (cond (eqb event 6) 2
+                                                (cond (eqb event 7) 2 4)))))
+                                (cond (eqb state 5)
+                                    (cond (eqb event 7) 2 5)
+                                    state)))))))
+
+abbrev pub pg_fsm_ok : ℕ → ℕ → ℕ
+pg_fsm_ok state event =
+    cond (eqb state 6) 0
+        (cond (eqb event 8) 1
+            (cond (eqb state 0) (cond (eqb event 0) 1 0)
+                (cond (eqb state 1) (cond (eqb event 1) 1 0)
+                    (cond (eqb state 2)
+                        (cond (eqb event 2) 1 (cond (eqb event 5) 1 0))
+                        (cond (eqb state 3)
+                            (cond (eqb event 3) 1 (cond (eqb event 4) 1 0))
+                            (cond (eqb state 4)
+                                (cond (eqb event 2) 1
+                                    (cond (eqb event 3) 1
+                                        (cond (eqb event 4) 1
+                                            (cond (eqb event 6) 1
+                                                (cond (eqb event 7) 1 0)))))
+                                (cond (eqb state 5)
+                                    (cond (eqb event 7) 1 0)
+                                    0)))))))

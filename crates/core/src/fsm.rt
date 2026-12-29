@@ -42,12 +42,7 @@ pub struct PgFsmStep {
 ///   - `S_CLOSED` is strictly absorbing.
 pub fn pg_fsm_step(state: u8, event: u8) -> PgFsmStep
     requires valid { (state ≤ 6) × (event ≤ 8) }
-    ensures bounded { (result.next_state ≤ 6) × (result.ok ≤ 1) }
-    ensures closed_terminal { (state ≡ 6) → (result.next_state ≡ 6) × (result.ok ≡ 0) }
-    ensures no_query_pre_auth { (state < 2) × (event ≡ 2) → (result.ok ≡ 0) }
-    ensures failed_tx_blocks_query { (state ≡ 5) × (event ≡ 2) → (result.ok ≡ 0) × (result.next_state ≡ 5) }
-    ensures failed_tx_blocks_commit { (state ≡ 5) × (event ≡ 6) → (result.ok ≡ 0) × (result.next_state ≡ 5) }
-    ensures rollback_recovers { (state ≡ 5) × (event ≡ 7) → (result.ok ≡ 1) × (result.next_state ≡ 2) }
+    ensures exact { (result.next_state ≡ specs.pg_fsm_next state event) × (result.ok ≡ specs.pg_fsm_ok state event) }
 {
     if state == S_CLOSED {
         PgFsmStep { next_state: S_CLOSED, ok: 0 }
