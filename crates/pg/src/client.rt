@@ -11,11 +11,11 @@ use rattle_pg_core::{
     EV_CLOSE, EV_COMMIT, EV_QUERY, EV_QUERY_DONE, EV_QUERY_ERR, EV_ROLLBACK, EV_STARTUP, MSG_AUTH,
     MSG_BIND_COMPLETE, MSG_CMD_COMPLETE, MSG_DATA_ROW, MSG_EMPTY_QUERY, MSG_ERROR, MSG_NO_DATA,
     MSG_PARSE_COMPLETE, MSG_READY_FOR_QUERY, MSG_ROW_DESC, S_IN_FAILED_TX, S_IN_TX, S_READY_IDLE,
-    S_START, count_dollar_placeholders, decode_backend_header, decode_data_row,
-    decode_error_message, decode_row_description, encode_bind, encode_describe_portal,
-    encode_execute, encode_parse, encode_password, encode_sasl_initial, encode_sasl_response,
-    encode_simple_query, encode_ssl_request, encode_startup, encode_sync, encode_terminate,
-    pg_fsm_step, pool_checkin, pool_checkout, rd_u32_be,
+    S_START, count_dollar_placeholders, decode_backend_header, decode_error_message,
+    decode_row_description, encode_describe_portal, encode_execute, encode_parse, encode_password,
+    encode_sasl_initial, encode_sasl_response, encode_simple_query, encode_ssl_request,
+    encode_startup, encode_sync, encode_terminate, pg_fsm_step, pool_checkin, pool_checkout,
+    rd_i32_be, rd_u16_be, rd_u32_be, validate_bind_params,
 };
 use rattle_tls::{ClientConfig, TlsConnector, TlsStream};
 use core::task::{Context, Poll};
@@ -130,10 +130,15 @@ impl PgRow {
         let mut acc: i64 = 0;
         while i < b.len() {
             if b[i] < b'0' || b[i] > b'9' { return None; }
-            acc = acc.saturating_mul(10).saturating_add((b[i] - b'0') as i64);
+            let d = (b[i] - b'0') as i64;
+            if neg {
+                acc = acc.checked_mul(10)?.checked_sub(d)?;
+            } else {
+                acc = acc.checked_mul(10)?.checked_add(d)?;
+            }
             i = i.saturating_add(1);
         }
-        Some(if neg { 0i64.saturating_sub(acc) } else { acc })
+        Some(acc)
     }
 
     pub fn get_bool(&self, idx: usize) -> Option<bool> {
@@ -144,10 +149,101 @@ impl PgRow {
     }
 }
 
+#[partial]
+fn has_nul(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut i: usize = 0;
+    while i < b.len() {
+        if b[i] == 0 { return true; }
+        i = i.saturating_add(1);
+    }
+    false
+}
+
+#[partial]
+fn encode_bind_typed(expected_placeholders: u32, params: &[Option<Vec<u8>>], fmts: &[u16]) -> Option<Vec<u8>> {
+    if fmts.len() != params.len() { return None; }
+    let count_u32 = if params.len() > 65_535 { 65_536u32 } else { (params.len() & 0xffff) as u32 };
+    if validate_bind_params(expected_placeholders, count_u32) == 0 { return None; }
+    let mut body = Vec::with_capacity(64);
+    body.push(0); // portal ""
+    body.push(0); // stmt ""
+    body.push(((count_u32 >> 8) & 0xff) as u8);
+    body.push((count_u32 & 0xff) as u8);
+    let mut fi: usize = 0;
+    while fi < fmts.len() {
+        if fmts[fi] > 1 { return None; }
+        body.push(((fmts[fi] >> 8) & 0xff) as u8);
+        body.push((fmts[fi] & 0xff) as u8);
+        fi = fi.saturating_add(1);
+    }
+    body.push(((count_u32 >> 8) & 0xff) as u8);
+    body.push((count_u32 & 0xff) as u8);
+    let mut i: usize = 0;
+    while i < params.len() {
+        match params[i] {
+            None => { body.extend_from_slice(&(-1i32).to_be_bytes()); }
+            Some(ref v) => {
+                body.extend_from_slice(&((v.len() & 0xffff_ffff) as u32).to_be_bytes());
+                body.extend_from_slice(v.as_slice());
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    body.push(0); body.push(0); // text result format
+    let len = body.len().saturating_add(4);
+    let mut out = Vec::with_capacity(len.saturating_add(1));
+    out.push(b'B');
+    out.extend_from_slice(&((len & 0xffff_ffff) as u32).to_be_bytes());
+    out.extend_from_slice(body.as_slice());
+    Some(out)
+}
+
+#[partial]
+fn decode_data_row_strict(payload: &[u8]) -> Option<Vec<Option<Vec<u8>>>> {
+    let ncols = rd_u16_be(payload, 0)? as usize;
+    let mut fields: Vec<Option<Vec<u8>>> = Vec::with_capacity(ncols);
+    let mut off: usize = 2;
+    let mut c: usize = 0;
+    while c < ncols {
+        let flen = rd_i32_be(payload, off)?;
+        off = off.saturating_add(4);
+        if flen == -1 {
+            fields.push(None);
+        } else if flen < -1 {
+            return None;
+        } else {
+            let ulen = flen as usize;
+            let Some(end) = off.checked_add(ulen) else { return None; };
+            if end > payload.len() || off > end { return None; }
+            fields.push(Some(payload[off..end].to_vec()));
+            off = end;
+        }
+        c = c.saturating_add(1);
+    }
+    if off != payload.len() { return None; }
+    Some(fields)
+}
+
+#[partial]
+fn sasl_offers_scram_sha256(payload: &[u8]) -> bool {
+    if payload.len() <= 4 { return false; }
+    let mut off: usize = 4;
+    while off < payload.len() {
+        let start = off;
+        while off < payload.len() && payload[off] != 0 { off = off.saturating_add(1); }
+        if start == off { break; }
+        if start <= off && off <= payload.len() && &payload[start..off] == b"SCRAM-SHA-256" { return true; }
+        off = off.saturating_add(1);
+    }
+    false
+}
+
 #[derive(Drop)]
 pub struct PgClient<S> {
     inner: Pin<Box<S>>,
     fsm_state: u8,
+    dirty: bool,
 }
 
 impl<S: AsyncRead + AsyncWrite + Drop> PgClient<S> {
@@ -155,6 +251,9 @@ impl<S: AsyncRead + AsyncWrite + Drop> PgClient<S> {
     pub fn fsm_state(&self) -> u8
         ensures exact { result ≡ self.now.fsm_state }
     { self.fsm_state }
+
+    #[total]
+    pub fn is_dirty(&self) -> bool { self.dirty }
 
     /// Upgrade a raw stream via PG v3 `SSLRequest` -> `rattle-tls` TLS 1.3, then authenticate!
     #[partial] #[unconfined]
@@ -196,6 +295,7 @@ impl<S: AsyncRead + AsyncWrite + Drop> PgClient<S> {
     }
 
     /// Connect & authenticate over any `AsyncRead + AsyncWrite` (`AsyncTcpStream`, `TlsStream`, `SimTcpStream`).
+    /// Rejects cleartext password downgrade by default; requires SCRAM-SHA-256 mutual auth or server `AUTH_OK`.
     #[partial]
     pub async fn connect(
         stream: S,
@@ -204,15 +304,45 @@ impl<S: AsyncRead + AsyncWrite + Drop> PgClient<S> {
         database: &str,
         client_nonce: &str,
     ) -> Result<PgClient<S>, PgError> {
-        let mut cli = PgClient { inner: Box::pin(stream), fsm_state: S_START };
+        PgClient::connect_inner(stream, user, password, database, client_nonce, false).await
+    }
+
+    /// Connect & authenticate with explicit opt-in for `AUTH_CLEARTEXT` on trusted/TLS links.
+    #[partial]
+    pub async fn connect_allow_cleartext(
+        stream: S,
+        user: &str,
+        password: &str,
+        database: &str,
+        client_nonce: &str,
+    ) -> Result<PgClient<S>, PgError> {
+        PgClient::connect_inner(stream, user, password, database, client_nonce, true).await
+    }
+
+    #[partial]
+    async fn connect_inner(
+        stream: S,
+        user: &str,
+        password: &str,
+        database: &str,
+        client_nonce: &str,
+        allow_cleartext: bool,
+    ) -> Result<PgClient<S>, PgError> {
+        let mut cli = PgClient { inner: Box::pin(stream), fsm_state: S_START, dirty: false };
         let st = pg_fsm_step(cli.fsm_state, EV_STARTUP);
         if st.ok == 0 { return Err(PgError::InvalidState); }
         cli.fsm_state = st.next_state;
 
+        if has_nul(user) || has_nul(database) {
+            return Err(PgError::Protocol(String::from("embedded NUL byte in startup parameters")));
+        }
         let startup = encode_startup(user, database);
         write_all(cli.inner.as_mut(), startup.as_slice()).await.map_err(|_| PgError::Io)?;
 
         let mut scram_opt: Option<ScramClient> = None;
+        let mut scram_started = false;
+        let mut scram_verified = false;
+        let mut auth_ok = false;
         loop {
             let (tag, payload) = cli.read_msg().await?;
             if tag == MSG_ERROR {
@@ -221,16 +351,36 @@ impl<S: AsyncRead + AsyncWrite + Drop> PgClient<S> {
             if tag == MSG_AUTH {
                 let code = rd_u32_be(payload.as_slice(), 0).unwrap_or(99);
                 if code == AUTH_OK {
+                    if auth_ok {
+                        return Err(PgError::AuthFailed(String::from("duplicate AuthenticationOk")));
+                    }
+                    if scram_started && !scram_verified {
+                        return Err(PgError::AuthFailed(String::from("SCRAM mutual authentication missing SASL final")));
+                    }
                     if cli.fsm_state > 6 { return Err(PgError::InvalidState); }
                     let st2 = pg_fsm_step(cli.fsm_state, EV_AUTH_OK);
                     if st2.ok == 0 { return Err(PgError::InvalidState); }
                     cli.fsm_state = st2.next_state;
+                    auth_ok = true;
                 } else if code == AUTH_CLEARTEXT {
+                    if !allow_cleartext || scram_started {
+                        return Err(PgError::AuthFailed(String::from("cleartext authentication rejected")));
+                    }
+                    if has_nul(password) {
+                        return Err(PgError::Protocol(String::from("embedded NUL byte in password")));
+                    }
                     let pw = encode_password(password);
                     write_all(cli.inner.as_mut(), pw.as_slice()).await.map_err(|_| PgError::Io)?;
                 } else if code == AUTH_SASL {
+                    if scram_started || auth_ok {
+                        return Err(PgError::AuthFailed(String::from("unexpected AUTH_SASL")));
+                    }
+                    if !sasl_offers_scram_sha256(payload.as_slice()) {
+                        return Err(PgError::AuthFailed(String::from("server did not offer SCRAM-SHA-256")));
+                    }
                     let (sc, first) = ScramClient::start(user, client_nonce);
                     scram_opt = Some(sc);
+                    scram_started = true;
                     let pkt = encode_sasl_initial("SCRAM-SHA-256", first.as_bytes());
                     write_all(cli.inner.as_mut(), pkt.as_slice()).await.map_err(|_| PgError::Io)?;
                 } else if code == AUTH_SASL_CONTINUE {
@@ -249,10 +399,14 @@ impl<S: AsyncRead + AsyncWrite + Drop> PgClient<S> {
                     if !sc.verify_server_final(s_final) {
                         return Err(PgError::AuthFailed(String::from("SCRAM server signature mismatch")));
                     }
+                    scram_verified = true;
                 } else {
                     return Err(PgError::AuthFailed(String::from("unsupported auth scheme")));
                 }
             } else if tag == MSG_READY_FOR_QUERY {
+                if !auth_ok || cli.fsm_state != S_READY_IDLE || (scram_started && !scram_verified) {
+                    return Err(PgError::AuthFailed(String::from("ReadyForQuery before completed authentication")));
+                }
                 return Ok(cli);
             }
         }
@@ -281,12 +435,14 @@ impl<S: AsyncRead + AsyncWrite + Drop> PgClient<S> {
     /// Execute a simple SQL command (e.g. DDL `CREATE TABLE`, `DROP TABLE`).
     #[partial]
     pub async fn execute_simple(&mut self, sql: &str) -> Result<String, PgError> {
-        if self.fsm_state > 6 { return Err(PgError::InvalidState); }
+        if self.dirty || self.fsm_state > 6 { return Err(PgError::InvalidState); }
         let st = pg_fsm_step(self.fsm_state, EV_QUERY);
         if st.ok == 0 { return Err(PgError::InvalidState); }
-        self.fsm_state = st.next_state;
-
+        if has_nul(sql) { return Err(PgError::Protocol(String::from("embedded NUL byte in SQL"))); }
         let pkt = encode_simple_query(sql);
+        self.fsm_state = st.next_state;
+        self.dirty = true;
+
         write_all(self.inner.as_mut(), pkt.as_slice()).await.map_err(|_| PgError::Io)?;
         let mut cmd_tag = String::new();
         let mut err_msg: Option<String> = None;
@@ -302,6 +458,7 @@ impl<S: AsyncRead + AsyncWrite + Drop> PgClient<S> {
             } else if tag == MSG_READY_FOR_QUERY {
                 let tx = if !payload.is_empty() { payload[0] } else { b'I' };
                 self.sync_ready_state(tx);
+                self.dirty = false;
                 if let Some(em) = err_msg { return Err(PgError::ServerError(em)); }
                 return Ok(cmd_tag);
             }
@@ -312,24 +469,30 @@ impl<S: AsyncRead + AsyncWrite + Drop> PgClient<S> {
     /// enforcing AnTT-proved `validate_bind_params` so parameters never interpolate into SQL text.
     #[partial]
     pub async fn query_params(&mut self, sql: &str, params: &[PgValue]) -> Result<Vec<PgRow>, PgError> {
-        if self.fsm_state > 6 { return Err(PgError::InvalidState); }
+        if self.dirty || self.fsm_state > 6 { return Err(PgError::InvalidState); }
         let st = pg_fsm_step(self.fsm_state, EV_QUERY);
         if st.ok == 0 { return Err(PgError::InvalidState); }
 
+        if has_nul(sql) { return Err(PgError::Protocol(String::from("embedded NUL byte in SQL"))); }
+        let parse_pkt = encode_parse("", sql);
         let expected = count_dollar_placeholders(sql);
         let mut encoded: Vec<Option<Vec<u8>>> = Vec::with_capacity(params.len());
+        let mut formats: Vec<u16> = Vec::with_capacity(params.len());
         let mut i: usize = 0;
         while i < params.len() {
+            let fmt = match params[i] { PgValue::Bytes(_) => 1u16, _ => 0u16 };
+            formats.push(fmt);
             encoded.push(encode_pg_value(&params[i]));
             i = i.saturating_add(1);
         }
-        let Some(bind_pkt) = encode_bind("", "", expected, encoded.as_slice()) else {
+        let Some(bind_pkt) = encode_bind_typed(expected, encoded.as_slice(), formats.as_slice()) else {
             return Err(PgError::ParamCountMismatch);
         };
         self.fsm_state = st.next_state;
+        self.dirty = true;
 
         let mut wire = Vec::with_capacity(256);
-        wire.extend_from_slice(encode_parse("", sql).as_slice());
+        wire.extend_from_slice(parse_pkt.as_slice());
         wire.extend_from_slice(bind_pkt.as_slice());
         wire.extend_from_slice(encode_describe_portal("").as_slice());
         wire.extend_from_slice(encode_execute("", 0).as_slice());
@@ -339,13 +502,24 @@ impl<S: AsyncRead + AsyncWrite + Drop> PgClient<S> {
         let mut cols: Vec<String> = Vec::new();
         let mut rows: Vec<PgRow> = Vec::new();
         let mut err_msg: Option<String> = None;
+        let mut proto_err: Option<String> = None;
         loop {
             let (tag, payload) = self.read_msg().await?;
             if tag == MSG_ROW_DESC {
-                if let Some(c) = decode_row_description(payload.as_slice()) { cols = c; }
+                match decode_row_description(payload.as_slice()) {
+                    Some(c) => { cols = c; }
+                    None => { proto_err = Some(String::from("malformed RowDescription")); }
+                }
             } else if tag == MSG_DATA_ROW {
-                if let Some(fields) = decode_data_row(payload.as_slice()) {
-                    rows.push(PgRow { columns: cols.clone(), fields });
+                match decode_data_row_strict(payload.as_slice()) {
+                    Some(fields) => {
+                        if !cols.is_empty() && fields.len() != cols.len() {
+                            proto_err = Some(String::from("DataRow field count mismatch"));
+                        } else {
+                            rows.push(PgRow { columns: cols.clone(), fields });
+                        }
+                    }
+                    None => { proto_err = Some(String::from("malformed DataRow")); }
                 }
             } else if tag == MSG_ERROR {
                 err_msg = Some(decode_error_message(payload.as_slice()));
@@ -357,67 +531,69 @@ impl<S: AsyncRead + AsyncWrite + Drop> PgClient<S> {
                 let ev = if err_msg.is_some() { EV_QUERY_ERR } else { EV_QUERY_DONE };
                 if self.fsm_state <= 6 { self.fsm_state = pg_fsm_step(self.fsm_state, ev).next_state; }
                 self.sync_ready_state(tx);
+                self.dirty = false;
                 if let Some(em) = err_msg { return Err(PgError::ServerError(em)); }
+                if let Some(pe) = proto_err { return Err(PgError::Protocol(pe)); }
                 return Ok(rows);
             }
         }
     }
 
     #[partial]
-    pub async fn begin(&mut self) -> Result<(), PgError> {
-        if self.fsm_state > 6 { return Err(PgError::InvalidState); }
-        let st = pg_fsm_step(self.fsm_state, EV_BEGIN);
+    async fn run_tx_cmd(&mut self, ev: u8, sql: &str, default_tx: u8, reject_rollback_tag: bool) -> Result<(), PgError> {
+        if self.dirty || self.fsm_state > 6 || ev > 8 { return Err(PgError::InvalidState); }
+        let st = pg_fsm_step(self.fsm_state, ev);
         if st.ok == 0 { return Err(PgError::InvalidState); }
-        let pkt = encode_simple_query("BEGIN");
+        if has_nul(sql) { return Err(PgError::Protocol(String::from("embedded NUL byte in SQL"))); }
+        let pkt = encode_simple_query(sql);
+        self.dirty = true;
         write_all(self.inner.as_mut(), pkt.as_slice()).await.map_err(|_| PgError::Io)?;
+        let mut cmd_tag = String::new();
+        let mut err_msg: Option<String> = None;
         loop {
             let (tag, payload) = self.read_msg().await?;
-            if tag == MSG_ERROR { return Err(PgError::ServerError(decode_error_message(payload.as_slice()))); }
-            if tag == MSG_READY_FOR_QUERY {
+            if tag == MSG_CMD_COMPLETE {
+                let n = if !payload.is_empty() && payload[payload.len().saturating_sub(1)] == 0 {
+                    payload.len().saturating_sub(1)
+                } else { payload.len() };
+                if let Ok(s) = core::str::from_utf8(&payload[..n]) { cmd_tag = String::from(s); }
+            } else if tag == MSG_ERROR {
+                err_msg = Some(decode_error_message(payload.as_slice()));
+            } else if tag == MSG_READY_FOR_QUERY {
                 self.fsm_state = st.next_state;
-                let tx = if !payload.is_empty() { payload[0] } else { b'T' };
+                let tx = if !payload.is_empty() { payload[0] } else { default_tx };
                 self.sync_ready_state(tx);
+                self.dirty = false;
+                if let Some(em) = err_msg { return Err(PgError::ServerError(em)); }
+                if reject_rollback_tag && cmd_tag == "ROLLBACK" {
+                    return Err(PgError::ServerError(String::from("COMMIT rolled back")));
+                }
                 return Ok(());
             }
         }
+    }
+
+    #[partial]
+    pub async fn begin(&mut self) -> Result<(), PgError> {
+        self.run_tx_cmd(EV_BEGIN, "BEGIN", b'T', false).await
     }
 
     #[partial]
     pub async fn commit(&mut self) -> Result<(), PgError> {
-        if self.fsm_state > 6 { return Err(PgError::InvalidState); }
-        let st = pg_fsm_step(self.fsm_state, EV_COMMIT);
-        if st.ok == 0 { return Err(PgError::InvalidState); }
-        let pkt = encode_simple_query("COMMIT");
-        write_all(self.inner.as_mut(), pkt.as_slice()).await.map_err(|_| PgError::Io)?;
-        loop {
-            let (tag, payload) = self.read_msg().await?;
-            if tag == MSG_ERROR { return Err(PgError::ServerError(decode_error_message(payload.as_slice()))); }
-            if tag == MSG_READY_FOR_QUERY {
-                self.fsm_state = st.next_state;
-                let tx = if !payload.is_empty() { payload[0] } else { b'I' };
-                self.sync_ready_state(tx);
-                return Ok(());
-            }
-        }
+        self.run_tx_cmd(EV_COMMIT, "COMMIT", b'I', true).await
     }
 
     #[partial]
     pub async fn rollback(&mut self) -> Result<(), PgError> {
-        if self.fsm_state > 6 { return Err(PgError::InvalidState); }
-        let st = pg_fsm_step(self.fsm_state, EV_ROLLBACK);
-        if st.ok == 0 { return Err(PgError::InvalidState); }
-        let pkt = encode_simple_query("ROLLBACK");
-        write_all(self.inner.as_mut(), pkt.as_slice()).await.map_err(|_| PgError::Io)?;
-        loop {
-            let (tag, payload) = self.read_msg().await?;
-            if tag == MSG_ERROR { return Err(PgError::ServerError(decode_error_message(payload.as_slice()))); }
-            if tag == MSG_READY_FOR_QUERY {
-                self.fsm_state = st.next_state;
-                let tx = if !payload.is_empty() { payload[0] } else { b'I' };
-                self.sync_ready_state(tx);
-                return Ok(());
-            }
-        }
+        self.run_tx_cmd(EV_ROLLBACK, "ROLLBACK", b'I', false).await
+    }
+
+    /// Reset session state (`DISCARD ALL`) before returning a connection to a shared pool.
+    #[partial]
+    pub async fn reset_session(&mut self) -> Result<(), PgError> {
+        let _ = self.execute_simple("DISCARD ALL").await?;
+        if self.fsm_state != S_READY_IDLE || self.dirty { return Err(PgError::InvalidState); }
+        Ok(())
     }
 
     #[partial]
@@ -474,7 +650,19 @@ impl<S: AsyncRead + AsyncWrite + Drop> PgPool<S> {
         let step = pool_checkin(self.checked_out);
         if step.ok == 0 { return Err(PgError::InvalidState); }
         self.checked_out = step.next_checked_out;
-        if conn.fsm_state() == S_READY_IDLE { self.idle.push(conn); }
+        if conn.fsm_state() == S_READY_IDLE && !conn.is_dirty() { self.idle.push(conn); }
+        Ok(())
+    }
+
+    /// Reset session state (`DISCARD ALL`) before returning `conn` to the idle pool; discards if reset fails.
+    #[partial]
+    pub async fn checkin_reset(&mut self, mut conn: PgClient<S>) -> Result<(), PgError> {
+        let step = pool_checkin(self.checked_out);
+        if step.ok == 0 { return Err(PgError::InvalidState); }
+        self.checked_out = step.next_checked_out;
+        if conn.fsm_state() == S_READY_IDLE && !conn.is_dirty() && conn.reset_session().await.is_ok() {
+            self.idle.push(conn);
+        }
         Ok(())
     }
 

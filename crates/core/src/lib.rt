@@ -19,10 +19,11 @@ pub use wire::{
     MSG_BACKEND_KEY, MSG_BIND_COMPLETE, MSG_CMD_COMPLETE, MSG_DATA_ROW, MSG_EMPTY_QUERY, MSG_ERROR,
     MSG_NO_DATA, MSG_NOTICE, MSG_PARAM_STATUS, MSG_PARSE_COMPLETE, MSG_READY_FOR_QUERY,
     MSG_ROW_DESC, count_dollar_placeholders, decode_backend_header, decode_data_row,
-    decode_error_message, decode_row_description, encode_bind, encode_describe_portal,
-    encode_execute, encode_parse, encode_password, encode_sasl_initial, encode_sasl_response,
-    encode_simple_query, encode_ssl_request, encode_startup, encode_sync, encode_terminate,
-    rd_i32_be, rd_u16_be, rd_u32_be,
+    decode_error_message, decode_row_description, encode_bind, encode_bind_with_formats,
+    encode_describe_portal, encode_execute, encode_parse, encode_password, encode_sasl_initial,
+    encode_sasl_response, encode_simple_query, encode_ssl_request, encode_startup, encode_sync,
+    encode_terminate, has_nul, rd_i32_be, rd_u16_be, rd_u32_be, try_encode_parse,
+    try_encode_password, try_encode_sasl_initial, try_encode_simple_query, try_encode_startup,
 };
 
 #[test]
@@ -93,4 +94,34 @@ fn test_pg_wire_decode_row_and_error() {
     let er = b"SERROR\0Mboom\0\0";
     let em = decode_error_message(er);
     assert!(em.contains("boom"));
+}
+
+#[test]
+fn test_pg_wire_security_regressions() {
+    // 1. NUL-byte injection rejected
+    assert!(try_encode_startup("alice\0database\0evil", "db").is_none());
+    assert!(try_encode_simple_query("SELECT 1\0; DROP TABLE x").is_none());
+    assert!(try_encode_parse("s\0", "SELECT 1").is_none());
+    assert!(try_encode_password("pw\0extra").is_none());
+    assert!(encode_bind("p\0", "", 0, &[]).is_none());
+
+    // 2. Binary parameter format codes in Bind
+    let b = encode_bind_with_formats("", "", 2, &[Some(b"hi".to_vec()), Some(vec![0x00, 0xff])], &[0, 1]).unwrap();
+    // Header: 'B'(1) + len(4) + portal ""\0(1) + stmt ""\0(1) + nfmt=2(2) + fmt0=0(2) + fmt1=1(2)
+    assert_eq!(b[0], b'B');
+    assert_eq!(rd_u16_be(b.as_slice(), 7), Some(2));
+    assert_eq!(rd_u16_be(b.as_slice(), 9), Some(0));
+    assert_eq!(rd_u16_be(b.as_slice(), 11), Some(1));
+
+    // 3. Malformed DataRow rejected (flen = -2, trailing bytes)
+    let bad_neg = [0u8, 1, 0xff, 0xff, 0xff, 0xfe];
+    assert!(decode_data_row(&bad_neg).is_none());
+    let trailing = [0u8, 1, 0xff, 0xff, 0xff, 0xff, 0x00];
+    assert!(decode_data_row(&trailing).is_none());
+
+    // 4. Placeholder counting ignores comments, dollar-quotes, E'...', and "..."
+    assert_eq!(count_dollar_placeholders("SELECT $1::int /* $9 /* $10 */ $11 */ -- $12\n"), 1);
+    assert_eq!(count_dollar_placeholders("SELECT $1, $$ $99 $$, $tag$ $88 $tag$"), 1);
+    assert_eq!(count_dollar_placeholders("SELECT $1, E'it\\'s $77', 'a''b $66', \"col$55\""), 1);
+    assert_eq!(count_dollar_placeholders("INSERT INTO t VALUES ($1, $2, $3)"), 3);
 }

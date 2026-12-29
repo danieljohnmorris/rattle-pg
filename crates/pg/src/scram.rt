@@ -82,7 +82,7 @@ pub fn pbkdf2_hmac_sha256_32(password: &[u8], salt: &[u8], iterations: u32) -> [
 pub struct ScramClient {
     client_first_bare: String,
     client_nonce: String,
-    expected_server_sig: [u8; 32],
+    expected_server_sig: Option<[u8; 32]>,
 }
 
 #[derive(Clone, Drop)]
@@ -131,7 +131,9 @@ pub fn parse_server_first(server_first: &str, client_nonce: &str) -> Option<Scra
         start = end.saturating_add(1);
     }
     // Enforce RFC 5802 server nonce prefix check + AnTT-proved SCRAM iteration bounds!
-    if !full_nonce.as_str().starts_with(client_nonce) { return None; }
+    if client_nonce.is_empty() || !full_nonce.as_str().starts_with(client_nonce) || full_nonce.len() <= client_nonce.len() {
+        return None;
+    }
     if validate_scram_iterations(iters) == 0 { return None; }
     let salt = base64_decode(salt_b64.as_str())?;
     Some(ScramChallenge { full_nonce, salt, iterations: iters })
@@ -151,7 +153,7 @@ impl ScramClient {
             ScramClient {
                 client_first_bare: bare,
                 client_nonce: String::from(client_nonce),
-                expected_server_sig: [0u8; 32],
+                expected_server_sig: None,
             },
             first,
         )
@@ -180,7 +182,7 @@ impl ScramClient {
         while i < 32 { proof[i] = client_key[i] ^ client_sig[i]; i = i.saturating_add(1); }
 
         let server_key = hmac_sha256(&salted, b"Server Key");
-        self.expected_server_sig = hmac_sha256(&server_key, auth_msg.as_bytes());
+        self.expected_server_sig = Some(hmac_sha256(&server_key, auth_msg.as_bytes()));
 
         let mut final_msg = without_proof;
         final_msg.push_str(",p=");
@@ -191,10 +193,12 @@ impl ScramClient {
     /// Step 3: constant-time verify server-final `v=<base64(ServerSignature)>`.
     #[partial]
     pub fn verify_server_final(&self, server_final: &str) -> bool {
+        let Some(ref expected) = self.expected_server_sig else { return false; };
         let b = server_final.as_bytes();
         if b.len() < 3 || b[0] != b'v' || b[1] != b'=' { return false; }
         let Ok(v_b64) = core::str::from_utf8(&b[2..]) else { return false; };
         let Some(got) = base64_decode(v_b64) else { return false; };
-        ct_eq(got.as_slice(), &self.expected_server_sig)
+        if got.len() != 32 { return false; }
+        ct_eq(got.as_slice(), expected)
     }
 }

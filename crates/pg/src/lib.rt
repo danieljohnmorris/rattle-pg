@@ -53,3 +53,25 @@ fn test_pg_value_variants() {
     assert_eq!(PgValue::Int64(42), PgValue::Int64(42));
     assert_ne!(PgValue::Bool(true), PgValue::Bool(false));
 }
+
+#[test]
+fn test_pg_scram_rejects_uninitialized_zero_sig() {
+    // Before process_server_first, verify_server_final MUST reject zeroed 32-byte sig!
+    let (client, _) = ScramClient::start("user", "rOprNGfwEbeRWgbNEkqO");
+    assert!(!client.verify_server_final("v=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="));
+}
+
+#[test]
+fn test_pg_row_get_i64_min_and_overflow() {
+    let row = PgRow {
+        columns: vec![String::from("a"), String::from("b"), String::from("c")],
+        fields: vec![
+            Some(b"-9223372036854775808".to_vec()),
+            Some(b"9223372036854775807".to_vec()),
+            Some(b"9223372036854775808".to_vec()),
+        ],
+    };
+    assert_eq!(row.get_i64(0), Some(i64::MIN));
+    assert_eq!(row.get_i64(1), Some(i64::MAX));
+    assert_eq!(row.get_i64(2), None);
+}
