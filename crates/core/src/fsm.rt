@@ -95,10 +95,7 @@ pub struct PoolStep {
 /// Proved connection pool checkout accounting: never exceeds `max_conns`.
 pub fn pool_checkout(checked_out: u32, max_conns: u32) -> PoolStep
     requires valid { checked_out ≤ max_conns }
-    ensures is_bool { result.ok ≤ 1 }
-    ensures never_exceeds { result.next_checked_out ≤ max_conns }
-    ensures grants_when_free { (checked_out < max_conns) → (result.ok ≡ 1) × (result.next_checked_out ≡ checked_out + 1) }
-    ensures rejects_when_full { (checked_out ≡ max_conns) → (result.ok ≡ 0) × (result.next_checked_out ≡ checked_out) }
+    ensures exact { (result.next_checked_out ≡ specs.pool_checkout_next checked_out max_conns) × (result.ok ≡ specs.pool_checkout_ok checked_out max_conns) }
 {
     if checked_out < max_conns {
         PoolStep { next_checked_out: checked_out + 1, ok: 1 }
@@ -109,9 +106,7 @@ pub fn pool_checkout(checked_out: u32, max_conns: u32) -> PoolStep
 
 /// Proved connection pool return accounting: strictly forbids underflow / double-return.
 pub fn pool_checkin(checked_out: u32) -> PoolStep
-    ensures is_bool { result.ok ≤ 1 }
-    ensures forbids_underflow { (checked_out ≡ 0) → (result.ok ≡ 0) × (result.next_checked_out ≡ 0) }
-    ensures returns_one { (checked_out > 0) → (result.ok ≡ 1) × (result.next_checked_out ≡ checked_out - 1) }
+    ensures exact { (result.next_checked_out ≡ specs.pool_checkin_next checked_out) × (result.ok ≡ specs.pool_checkin_ok checked_out) }
 {
     if checked_out == 0 {
         PoolStep { next_checked_out: 0, ok: 0 }
