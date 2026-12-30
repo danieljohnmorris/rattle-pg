@@ -182,7 +182,32 @@ impl PgRow {
         let slice = if b[0] == 1 && b.len() > 1 { &b[1..] } else { b };
         core::str::from_utf8(slice).ok()
     }
+
+    /// Decode a 4-byte binary big-endian `INT4`, 8-byte `INT8`/`TIMESTAMPTZ`, or 16-byte `UUID`.
+    pub fn get_i32_be(&self, idx: usize) -> Option<i32> {
+        if idx >= self.fields.len() { return None; }
+        let Some(ref b) = self.fields[idx] else { return None; };
+        if b.len() != 4 { return None; }
+        Some(i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    }
+    pub fn get_i64_be(&self, idx: usize) -> Option<i64> {
+        if idx >= self.fields.len() { return None; }
+        let Some(ref b) = self.fields[idx] else { return None; };
+        if b.len() != 8 { return None; }
+        Some(i64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+    }
+    pub fn get_uuid_be(&self, idx: usize) -> Option<[u8; 16]> {
+        if idx >= self.fields.len() { return None; }
+        let Some(ref b) = self.fields[idx] else { return None; };
+        if b.len() != 16 { return None; }
+        let mut out = [0u8; 16]; let mut i: usize = 0;
+        while i < 16 { out[i] = b[i]; i = i.saturating_add(1); }
+        Some(out)
+    }
+    pub fn get_timestamptz_unix_us_be(&self, idx: usize) -> Option<i64> { self.get_i64_be(idx)?.checked_add(946_684_800_000_000) }
 }
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct PreparedStmt { pub name: String, pub param_count: u32 }
 
 #[partial]
 fn has_nul(s: &str) -> bool {
@@ -193,12 +218,12 @@ fn has_nul(s: &str) -> bool {
 }
 
 #[partial]
-fn encode_bind_typed(expected_placeholders: u32, params: &[Option<Vec<u8>>], fmts: &[u16]) -> Option<Vec<u8>> {
-    if fmts.len() != params.len() { return None; }
+fn encode_bind_typed(stmt: &str, expected_placeholders: u32, params: &[Option<Vec<u8>>], fmts: &[u16]) -> Option<Vec<u8>> {
+    if fmts.len() != params.len() || has_nul(stmt) { return None; }
     let count_u32 = if params.len() > 65_535 { 65_536u32 } else { (params.len() & 0xffff) as u32 };
     if validate_bind_params(expected_placeholders, count_u32) == 0 { return None; }
     let mut body = Vec::with_capacity(64);
-    body.push(0); body.push(0);
+    body.push(0); body.extend_from_slice(stmt.as_bytes()); body.push(0);
     body.push(((count_u32 >> 8) & 0xff) as u8); body.push((count_u32 & 0xff) as u8);
     let mut fi: usize = 0;
     while fi < fmts.len() {
@@ -429,36 +454,11 @@ impl<S: AsyncRead + AsyncWrite + Drop> PgClient<S> {
         }
     }
 
-    /// Execute a parameterized extended query (`Parse` + `Bind` + `Describe` + `Execute` + `Sync`).
     #[partial]
-    pub async fn query_params(&mut self, sql: &str, params: &[PgValue]) -> Result<Vec<PgRow>, PgError> {
-        if self.dirty || self.fsm_state > 6 { return Err(PgError::InvalidState); }
-        let st = pg_fsm_step(self.fsm_state, EV_QUERY);
-        if st.ok == 0 { return Err(PgError::InvalidState); }
-        if has_nul(sql) { return Err(PgError::Protocol(String::from("embedded NUL byte in SQL"))); }
-        let parse_pkt = encode_parse("", sql);
-        let expected = count_dollar_placeholders(sql);
-        let mut encoded: Vec<Option<Vec<u8>>> = Vec::with_capacity(params.len());
-        let mut formats: Vec<u16> = Vec::with_capacity(params.len());
-        let mut i: usize = 0;
-        while i < params.len() {
-            formats.push(match params[i] { PgValue::Bytes(_) => 1u16, _ => 0u16 });
-            encoded.push(encode_pg_value(&params[i]));
-            i = i.saturating_add(1);
-        }
-        let Some(bind_pkt) = encode_bind_typed(expected, encoded.as_slice(), formats.as_slice()) else { return Err(PgError::ParamCountMismatch); };
-        self.fsm_state = st.next_state; self.dirty = true;
-        let mut wire = Vec::with_capacity(256);
-        wire.extend_from_slice(parse_pkt.as_slice());
-        wire.extend_from_slice(bind_pkt.as_slice());
-        wire.extend_from_slice(encode_describe_portal("").as_slice());
-        wire.extend_from_slice(encode_execute("", 0).as_slice());
-        wire.extend_from_slice(encode_sync().as_slice());
-        write_all(self.inner.as_mut(), wire.as_slice()).await.map_err(|_| PgError::Io)?;
-        let mut cols: Vec<String> = Vec::new();
-        let mut rows: Vec<PgRow> = Vec::new();
-        let mut err_msg: Option<String> = None;
-        let mut proto_err: Option<String> = None;
+    async fn run_extended_wire(&mut self, wire: &[u8]) -> Result<Vec<PgRow>, PgError> {
+        write_all(self.inner.as_mut(), wire).await.map_err(|_| PgError::Io)?;
+        let mut cols: Vec<String> = Vec::new(); let mut rows: Vec<PgRow> = Vec::new();
+        let mut err_msg: Option<String> = None; let mut proto_err: Option<String> = None;
         loop {
             let (tag, payload) = self.read_msg().await?;
             if tag == MSG_ROW_DESC {
@@ -483,6 +483,44 @@ impl<S: AsyncRead + AsyncWrite + Drop> PgClient<S> {
                 return Ok(rows);
             }
         }
+    }
+    #[partial]
+    async fn exec_bound(&mut self, parse_pkt: Option<&[u8]>, stmt: &str, expected: u32, params: &[PgValue]) -> Result<Vec<PgRow>, PgError> {
+        if self.dirty || self.fsm_state > 6 { return Err(PgError::InvalidState); }
+        let st = pg_fsm_step(self.fsm_state, EV_QUERY);
+        if st.ok == 0 { return Err(PgError::InvalidState); }
+        let mut enc: Vec<Option<Vec<u8>>> = Vec::with_capacity(params.len());
+        let mut fmts: Vec<u16> = Vec::with_capacity(params.len());
+        let mut i: usize = 0;
+        while i < params.len() { fmts.push(match params[i] { PgValue::Bytes(_) => 1u16, _ => 0u16 }); enc.push(encode_pg_value(&params[i])); i = i.saturating_add(1); }
+        let Some(bind_pkt) = encode_bind_typed(stmt, expected, enc.as_slice(), fmts.as_slice()) else { return Err(PgError::ParamCountMismatch); };
+        self.fsm_state = st.next_state; self.dirty = true;
+        let mut wire = Vec::with_capacity(256);
+        if let Some(pp) = parse_pkt { wire.extend_from_slice(pp); }
+        wire.extend_from_slice(bind_pkt.as_slice()); wire.extend_from_slice(encode_describe_portal("").as_slice());
+        wire.extend_from_slice(encode_execute("", 0).as_slice()); wire.extend_from_slice(encode_sync().as_slice());
+        self.run_extended_wire(wire.as_slice()).await
+    }
+    #[partial]
+    pub async fn prepare(&mut self, name: &str, sql: &str) -> Result<PreparedStmt, PgError> {
+        if !is_valid_pg_ident(name) || has_nul(sql) { return Err(PgError::Protocol(String::from("invalid prepared statement name or SQL"))); }
+        if self.dirty || self.fsm_state > 6 { return Err(PgError::InvalidState); }
+        let st = pg_fsm_step(self.fsm_state, EV_QUERY);
+        if st.ok == 0 { return Err(PgError::InvalidState); }
+        self.fsm_state = st.next_state; self.dirty = true;
+        let mut wire = encode_parse(name, sql); wire.extend_from_slice(encode_sync().as_slice());
+        let _ = self.run_extended_wire(wire.as_slice()).await?;
+        Ok(PreparedStmt { name: String::from(name), param_count: count_dollar_placeholders(sql) })
+    }
+    #[partial]
+    pub async fn query_prepared(&mut self, stmt: &PreparedStmt, params: &[PgValue]) -> Result<Vec<PgRow>, PgError> {
+        self.exec_bound(None, stmt.name.as_str(), stmt.param_count, params).await
+    }
+    #[partial]
+    pub async fn query_params(&mut self, sql: &str, params: &[PgValue]) -> Result<Vec<PgRow>, PgError> {
+        if has_nul(sql) { return Err(PgError::Protocol(String::from("embedded NUL byte in SQL"))); }
+        let parse_pkt = encode_parse("", sql);
+        self.exec_bound(Some(parse_pkt.as_slice()), "", count_dollar_placeholders(sql), params).await
     }
 
     #[partial]
@@ -532,32 +570,29 @@ impl<S: AsyncRead + AsyncWrite + Drop> PgClient<S> {
         Ok(())
     }
 
-    /// Subscribe to a PostgreSQL `LISTEN` channel (strictly validated SQL identifier).
+    /// Publish a notification via parameterized `SELECT pg_notify($1, $2)` (validated channel).
+    #[partial]
+    pub async fn notify(&mut self, channel: &str, payload: &str) -> Result<(), PgError> {
+        if !is_valid_pg_ident(channel) { return Err(PgError::Protocol(String::from("invalid PostgreSQL NOTIFY channel identifier"))); }
+        let _ = self.query_params("SELECT pg_notify($1, $2)", &[PgValue::Text(String::from(channel)), PgValue::Text(String::from(payload))]).await?;
+        Ok(())
+    }
+
     #[partial]
     pub async fn listen(&mut self, channel: &str) -> Result<(), PgError> {
         if !is_valid_pg_ident(channel) { return Err(PgError::Protocol(String::from("invalid PostgreSQL LISTEN channel identifier"))); }
         let mut sql = String::from("LISTEN "); sql.push_str(channel);
-        let _ = self.execute_simple(sql.as_str()).await?;
-        Ok(())
+        let _ = self.execute_simple(sql.as_str()).await?; Ok(())
     }
-
-    /// Unsubscribe from a PostgreSQL `LISTEN` channel (strictly validated SQL identifier).
     #[partial]
     pub async fn unlisten(&mut self, channel: &str) -> Result<(), PgError> {
         if !is_valid_pg_ident(channel) { return Err(PgError::Protocol(String::from("invalid PostgreSQL UNLISTEN channel identifier"))); }
         let mut sql = String::from("UNLISTEN "); sql.push_str(channel);
-        let _ = self.execute_simple(sql.as_str()).await?;
-        Ok(())
+        let _ = self.execute_simple(sql.as_str()).await?; Ok(())
     }
-
-    /// Drain asynchronous `NotificationResponse` (`'A'`) frames buffered during prior queries.
     pub fn take_notifications(&mut self) -> Vec<PgNotification> {
-        let mut out: Vec<PgNotification> = Vec::new();
-        core::mem::swap(&mut self.notifications, &mut out);
-        out
+        let mut out: Vec<PgNotification> = Vec::new(); core::mem::swap(&mut self.notifications, &mut out); out
     }
-
-    /// Return the next buffered notification, or await the next `'A'` frame from PostgreSQL.
     #[partial]
     pub async fn next_notification(&mut self) -> Result<PgNotification, PgError> {
         if !self.notifications.is_empty() { return Ok(self.notifications.remove(0)); }
@@ -566,44 +601,32 @@ impl<S: AsyncRead + AsyncWrite + Drop> PgClient<S> {
             if tag == MSG_NOTIFICATION {
                 if let Some(n) = decode_notification(payload.as_slice()) { return Ok(n); }
                 return Err(PgError::Protocol(String::from("malformed NotificationResponse")));
-            } else if tag == MSG_ERROR {
-                return Err(PgError::ServerError(decode_error_message(payload.as_slice())));
-            }
+            } else if tag == MSG_ERROR { return Err(PgError::ServerError(decode_error_message(payload.as_slice()))); }
         }
     }
-
     #[partial]
     pub async fn close(&mut self) -> Result<(), PgError> {
         if self.fsm_state <= 6 { self.fsm_state = pg_fsm_step(self.fsm_state, EV_CLOSE).next_state; }
-        let pkt = encode_terminate();
-        let _ = write_all(self.inner.as_mut(), pkt.as_slice()).await;
-        Ok(())
+        let pkt = encode_terminate(); let _ = write_all(self.inner.as_mut(), pkt.as_slice()).await; Ok(())
     }
 }
-
-/// Bounded PG connection pool wired to AnTT-proved `pool_checkout` & `pool_checkin`.
 #[derive(Drop)]
 pub struct PgPool<S> { max_conns: u32, checked_out: u32, idle: Vec<PgClient<S>> }
-
 impl<S: AsyncRead + AsyncWrite + Drop> PgPool<S> {
     #[total]
     pub fn new(max_conns: u32) -> PgPool<S>
         ensures exact { (result.max_conns ≡ max_conns) × (result.checked_out ≡ 0) }
     { PgPool { max_conns, checked_out: 0, idle: Vec::new() } }
-
     #[total] pub fn max_conns(&self) -> u32 ensures exact { result ≡ self.now.max_conns } { self.max_conns }
     #[total] pub fn checked_out(&self) -> u32 ensures exact { result ≡ self.now.checked_out } { self.checked_out }
     #[total] pub fn idle_count(&self) -> usize ensures exact { result ≡ length self.now.idle } { self.idle.len() }
     pub fn push_idle(&mut self, conn: PgClient<S>) { self.idle.push(conn); }
-
     pub fn try_checkout(&mut self) -> Result<Option<PgClient<S>>, PgError> {
         if self.checked_out > self.max_conns { return Err(PgError::PoolExhausted); }
         let step = pool_checkout(self.checked_out, self.max_conns);
         if step.ok == 0 { return Err(PgError::PoolExhausted); }
-        self.checked_out = step.next_checked_out;
-        Ok(self.idle.pop())
+        self.checked_out = step.next_checked_out; Ok(self.idle.pop())
     }
-
     pub fn checkin(&mut self, conn: PgClient<S>) -> Result<(), PgError> {
         let step = pool_checkin(self.checked_out);
         if step.ok == 0 { return Err(PgError::InvalidState); }
@@ -611,7 +634,6 @@ impl<S: AsyncRead + AsyncWrite + Drop> PgPool<S> {
         if conn.fsm_state() == S_READY_IDLE && !conn.is_dirty() { self.idle.push(conn); }
         Ok(())
     }
-
     #[partial]
     pub async fn checkin_reset(&mut self, mut conn: PgClient<S>) -> Result<(), PgError> {
         let step = pool_checkin(self.checked_out);
@@ -620,8 +642,6 @@ impl<S: AsyncRead + AsyncWrite + Drop> PgPool<S> {
         if conn.fsm_state() == S_READY_IDLE && !conn.is_dirty() && conn.reset_session().await.is_ok() { self.idle.push(conn); }
         Ok(())
     }
-
-    /// Checkout an idle connection after probing it with `ping()`; dead or dirty connections are discarded.
     #[partial]
     pub async fn checkout_healthy(&mut self) -> Result<Option<PgClient<S>>, PgError> {
         if self.checked_out > self.max_conns { return Err(PgError::PoolExhausted); }

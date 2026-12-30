@@ -7,7 +7,7 @@
 pub mod client;
 pub mod scram;
 
-pub use client::{PgClient, PgError, PgPool, PgRow, PgValue};
+pub use client::{PgClient, PgError, PgPool, PgRow, PgValue, PreparedStmt};
 pub use rattle_pg_core as core;
 pub use rattle_pg_core::{PgNotification, decode_notification, is_valid_pg_ident};
 pub use scram::{ScramChallenge, ScramClient, base64_decode, base64_encode, pbkdf2_hmac_sha256_32};
@@ -105,4 +105,17 @@ fn test_pg_row_typed_decoders_and_notification() {
     assert_eq!(n.pid, 0x1001);
     assert_eq!(n.channel, "jobs");
     assert_eq!(n.payload, "ping");
+}
+
+#[test]
+fn test_pg_row_binary_decoders() {
+    let row = PgRow {
+        columns: vec![String::from("i4"), String::from("i8"), String::from("u"), String::from("ts")],
+        fields: vec![
+            Some((-42i32).to_be_bytes().to_vec()), Some((123_456_789i64).to_be_bytes().to_vec()),
+            Some(vec![1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]), Some((1_000_000i64).to_be_bytes().to_vec()),
+        ],
+    };
+    assert_eq!(row.get_i32_be(0), Some(-42)); assert_eq!(row.get_i64_be(1), Some(123_456_789));
+    assert_eq!(row.get_uuid_be(2).unwrap()[15], 16); assert_eq!(row.get_timestamptz_unix_us_be(3), Some(946_684_801_000_000));
 }
