@@ -1,4 +1,149 @@
 -- Copyright 2026 Daniel Morris
 -- SPDX-License-Identifier: Apache-2.0
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
 
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+from Prim.Native.Nat use ℕ, zero, suc
+from std.Path use ◌∙◌, ap
+from std.List use append_assoc
+from RattleGenerated.Prelude use
+    List, [], length, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌/◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌<◌, ◌⊎◌, inl, inr, refl, Some, true, false
+from native.List use get_or, get_elem?, get_or-append, get_or-append_right, lengths
+from Rattle.core.specs.Traits.Clone use Appends, Equal, all_equal, same
+from Rattle.rattle_pg_core.specs use pg_tag_eq, be16_at, be32_at, be32, no_dollar_aux, no_dollar, has_dollar, is_ident_start_byte, is_ident_cont_byte, ident_cont_all, valid_pg_ident
+from Rattle.rattle_pg_core.crate.needs use
+    wire-push_u32_be-returns-goal,
+    wire-wrap_tagged-returns-goal,
+    wire-rd_u16_be-returns-goal,
+    wire-rd_u32_be-returns-goal,
+    wire-has_dollar_byte-loop-i-init-goal,
+    wire-has_dollar_byte-loop-i-preserved-goal,
+    wire-has_dollar_byte-returns-then-b-eq36-goal,
+    wire-is_valid_pg_ident-loop-i-init-goal,
+    wire-is_valid_pg_ident-loop-i-preserved-goal,
+    wire-is_valid_pg_ident-returns-then-not-ok-clause-exact-goal,
+    wire-is_valid_pg_ident-returns-then-not-ok0-clause-exact-goal,
+    wire-is_valid_pg_ident-returns-clause-exact-goal
+
+appends-eq : {old orig new : List ℕ} → Appends (Equal {A = ℕ}) old orig new → new ≡ old ++ orig
+appends-eq {old} {orig} (clones, ac, eq) = eq ∙ ap (λ xs. old ++ xs) (all_equal same orig clones ac)
+
+elem-get : {A : Type 0} (l : List A) (i : ℕ) (v d : A) → get_elem? l i ≡ Some v → get_or l i d ≡ v
+unfolding native.List.get_elem? native.List.get_or
+elem-get [] zero v d h = absurd (grind (h))
+elem-get [] (suc _) v d h = absurd (grind (h))
+elem-get (x ∷ _) zero v d h = grind (h)
+elem-get (_ ∷ xs) (suc i) v d h = elem-get xs i v d h
+
+pub wire-wrap_tagged-returns {𝓁} : wire-wrap_tagged-returns-goal {𝓁}
+unfolding pg_tag_eq be32
+wire-wrap_tagged-returns k =
+    let ext = appends-eq k.extend_from_slice.ensures.value in
+    grind (ext, k.push.ensures.value, k.push_u32_be.ensures.value, k.with_capacity-out.ensures.value, k.ranges.body-length, lengths)
+
+pub wire-rd_u16_be-returns {𝓁} : wire-rd_u16_be-returns-goal {𝓁}
+unfolding be16_at
+wire-rd_u16_be-returns k =
+    let g0 = elem-get k.args.b.now k.args.off _ 0 k.element-b.is in
+    let g1 = elem-get k.args.b.now (k.args.off + 1) _ 0 k.element-b-2.is in
+    grind (g0, g1)
+
+pub wire-rd_u32_be-returns {𝓁} : wire-rd_u32_be-returns-goal {𝓁}
+unfolding be32_at
+wire-rd_u32_be-returns k =
+    let g0 = elem-get k.args.b.now k.args.off _ 0 k.element-b.is in
+    let g1 = elem-get k.args.b.now (k.args.off + 1) _ 0 k.element-b-2.is in
+    let g2 = elem-get k.args.b.now (k.args.off + 2) _ 0 k.element-b-3.is in
+    let g3 = elem-get k.args.b.now (k.args.off + 3) _ 0 k.element-b-4.is in
+    grind (g0, g1, g2, g3, k.ranges-b-3.value, k.ranges-b-4.value)
+
+pub wire-has_dollar_byte-loop-i-init {𝓁} : wire-has_dollar_byte-loop-i-init-goal {𝓁}
+unfolding no_dollar_aux
+wire-has_dollar_byte-loop-i-init k = (omega, refl)
+
+pub wire-has_dollar_byte-loop-i-preserved {𝓁} : wire-has_dollar_byte-loop-i-preserved-goal {𝓁}
+unfolding no_dollar_aux
+wire-has_dollar_byte-loop-i-preserved k =
+    let inv = k.loop-i.invariant in
+    let lt : k.loop-i.i < length k.args.b.now = grind (k.loop-i-test.is, k.len.ensures.value) in
+    let next : k.saturating_add-i.result ≡ suc k.loop-i.i = grind (k.saturating_add-i.ensures.value, lt, k.ranges.b-length, k.target-width) in
+    let gi = elem-get k.args.b.now k.loop-i.i k.element-b.value 0 k.element-b.is in
+    (omega only (lt, next), grind (next, gi, k.if-b-eq36.is, inv.1))
+
+no_dollar_aux_false : (bs : List ℕ) (n i : ℕ) → i < n → get_or bs i 0 ≡ 36 → no_dollar_aux bs n ≡ false
+unfolding no_dollar_aux
+no_dollar_aux_false bs zero i h _ = absurd (omega only (h))
+no_dollar_aux_false bs (suc n) i h g =
+    let cases : (i < n) ⊎ (i ≡ n) = omega only (h) in
+    elim cases [
+        inl lt ↦ grind (no_dollar_aux_false bs n i lt g)
+      | inr eq ↦ grind (eq, g)
+    ]
+
+pub wire-has_dollar_byte-returns-then-b-eq36 {𝓁} : wire-has_dollar_byte-returns-then-b-eq36-goal {𝓁}
+unfolding has_dollar no_dollar
+wire-has_dollar_byte-returns-then-b-eq36 k =
+    let lt : k.loop-i.i < length k.args.b.now = grind (k.loop-i-test.is, k.len.ensures.value) in
+    let gi = elem-get k.args.b.now k.loop-i.i k.element-b.value 0 k.element-b.is in
+    let nd = no_dollar_aux_false k.args.b.now (length k.args.b.now) k.loop-i.i lt (grind (gi, k.if-b-eq36.is)) in
+    grind (nd)
+
+pub wire-push_u32_be-returns {𝓁} : wire-push_u32_be-returns-goal {𝓁}
+unfolding be32
+wire-push_u32_be-returns k =
+    let a = ((k.args.v / 16777216) % 256) ∷ [] in
+    let b = ((k.args.v / 65536) % 256) ∷ [] in
+    let c = ((k.args.v / 256) % 256) ∷ [] in
+    let d = (k.args.v % 256) ∷ [] in
+    grind (k.push.ensures.value, k.push-2.ensures.value, k.push-3.ensures.value, k.push-4.ensures.value,
+        k.ranges.v,
+        append_assoc k.args.out.old a b,
+        append_assoc k.args.out.old (a ++ b) c,
+        append_assoc k.args.out.old ((a ++ b) ++ c) d)
+
+ident_cont_false : (bs : List ℕ) (n i : ℕ) → i < n → is_ident_cont_byte (get_or bs i 0) ≡ false → ident_cont_all bs n ≡ false
+unfolding ident_cont_all
+ident_cont_false bs zero i h _ = absurd (omega only (h))
+ident_cont_false bs (suc n) i h g =
+    let cases : (i < n) ⊎ (i ≡ n) = omega only (h) in
+    elim cases [
+        inl lt ↦ grind (ident_cont_false bs n i lt g)
+      | inr eq ↦ grind (eq, g)
+    ]
+
+pub wire-is_valid_pg_ident-loop-i-init {𝓁} : wire-is_valid_pg_ident-loop-i-init-goal {𝓁}
+unfolding ident_cont_all
+wire-is_valid_pg_ident-loop-i-init k = (omega, refl)
+
+pub wire-is_valid_pg_ident-loop-i-preserved {𝓁} : wire-is_valid_pg_ident-loop-i-preserved-goal {𝓁}
+unfolding ident_cont_all is_ident_cont_byte is_ident_start_byte
+wire-is_valid_pg_ident-loop-i-preserved k =
+    let inv = k.loop-i.invariant in
+    let lt : k.loop-i.i < length k.as_bytes-b.result.now = grind (k.loop-i-test.is, k.len-2.ensures.value) in
+    let next : k.saturating_add-i.result ≡ suc k.loop-i.i = grind (k.saturating_add-i.ensures.value, lt, k.ranges.name-facts, k.as_bytes-b.ensures, k.target-width) in
+    let gi = elem-get k.as_bytes-b.result.now k.loop-i.i k.element-b-2.value 0 k.element-b-2.is in
+    (omega only (lt, next), grind (next, gi, k.if-not-ok.is, inv.1))
+
+pub wire-is_valid_pg_ident-returns-then-not-ok0-clause-exact {𝓁} : wire-is_valid_pg_ident-returns-then-not-ok0-clause-exact-goal {𝓁}
+unfolding valid_pg_ident is_ident_start_byte
+wire-is_valid_pg_ident-returns-then-not-ok0-clause-exact k =
+    let g0 = elem-get k.as_bytes-b.result.now 0 k.element-b.value 0 k.element-b.is in
+    grind (g0, k.as_bytes-b.ensures, k.if-not-ok0.is)
+
+pub wire-is_valid_pg_ident-returns-then-not-ok-clause-exact {𝓁} : wire-is_valid_pg_ident-returns-then-not-ok-clause-exact-goal {𝓁}
+unfolding valid_pg_ident ident_cont_all is_ident_cont_byte is_ident_start_byte
+wire-is_valid_pg_ident-returns-then-not-ok-clause-exact k =
+    let lt : k.loop-i.i < length k.as_bytes-b.result.now = grind (k.loop-i-test.is, k.len-2.ensures.value) in
+    let gi = elem-get k.as_bytes-b.result.now k.loop-i.i k.element-b-2.value 0 k.element-b-2.is in
+    let bad : is_ident_cont_byte (get_or k.as_bytes-b.result.now k.loop-i.i 0) ≡ false = grind (gi, k.if-not-ok.is) in
+    let fal = ident_cont_false k.as_bytes-b.result.now (length k.as_bytes-b.result.now) k.loop-i.i lt bad in
+    grind (fal, k.as_bytes-b.ensures)
+
+pub wire-is_valid_pg_ident-returns-clause-exact {𝓁} : wire-is_valid_pg_ident-returns-clause-exact-goal {𝓁}
+unfolding valid_pg_ident is_ident_start_byte
+wire-is_valid_pg_ident-returns-clause-exact k =
+    let inv = k.loop-i.invariant in
+    let g0 = elem-get k.as_bytes-b.result.now 0 k.element-b.value 0 k.element-b.is in
+    let eq_len : k.loop-i.i ≡ length k.as_bytes-b.result.now = grind (inv.0, k.loop-i-test.is, k.len-2.ensures.value) in
+    grind (g0, eq_len, inv.1, k.as_bytes-b.ensures, k.if-not-ok0.is, k.if-len-gt63.is, k.len.ensures.value, k.len-2.ensures.value)

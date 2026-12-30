@@ -1,7 +1,8 @@
 -- Copyright 2026 Daniel Morris
 -- SPDX-License-Identifier: Apache-2.0
-from Prim.Native.Nat use ℕ
-from RattleGenerated.Prelude use cond, eqb
+from Prim.Native.Nat use ℕ, zero, suc
+from RattleGenerated.Prelude use ℤ, pos, ◌-ℤ◌, Bool, List, take, drop, [], ◌∷◌, ◌++◌, true, false, length, ◌≡◌, ◌≤◌, ◌<◌, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, cond, eqb, ltb, not, ◌&&◌, ◌||◌
+pub from native.List use get_or
 
 -- Exact PG v3 connection & transaction FSM transition function (states 0..=6, events 0..=8).
 -- Returns encoded pair: next_state * 2 + ok.
@@ -64,3 +65,75 @@ pg_fsm_ok state event =
                                 (cond (eqb state 5)
                                     (cond (eqb event 7) 1 0)
                                     0)))))))
+
+abbrev pub pg_tag_eq : List ℕ → ℕ → Bool
+pg_tag_eq bs tag = cond (ltb (length bs) 5) false (eqb (get_or bs 0 0) tag)
+
+abbrev pub pg_msg_len_ok : ℕ → Bool
+pg_msg_len_ok len = cond (ltb len 4) false (cond (ltb 16777216 len) false true)
+
+abbrev pub be32_at : List ℕ → ℕ → ℕ
+be32_at b o =
+    get_or b o 0 * 16777216
+    + get_or b (o + 1) 0 * 65536
+    + get_or b (o + 2) 0 * 256
+    + get_or b (o + 3) 0
+
+abbrev pub pool_checkout_next : ℕ → ℕ → ℕ
+pool_checkout_next checked_out max_conns = cond (ltb checked_out max_conns) (checked_out + 1) checked_out
+
+abbrev pub pool_checkout_ok : ℕ → ℕ → ℕ
+pool_checkout_ok checked_out max_conns = cond (ltb checked_out max_conns) 1 0
+
+abbrev pub pool_checkin_next : ℕ → ℕ
+pool_checkin_next checked_out = cond (eqb checked_out 0) 0 (checked_out - 1)
+
+abbrev pub pool_checkin_ok : ℕ → ℕ
+pool_checkin_ok checked_out = cond (eqb checked_out 0) 0 1
+
+abbrev pub be16_at : List ℕ → ℕ → ℕ
+be16_at b o = get_or b o 0 * 256 + get_or b (o + 1) 0
+
+abbrev pub be32 : ℕ → List ℕ
+be32 v = ((v / 16777216) % 256) ∷ ((v / 65536) % 256) ∷ ((v / 256) % 256) ∷ (v % 256) ∷ []
+
+unfoldable pub no_dollar_aux : List ℕ → ℕ → Bool
+no_dollar_aux bs zero = true
+no_dollar_aux bs (suc i) = cond (eqb (get_or bs i 0) 36) false (no_dollar_aux bs i)
+
+abbrev pub no_dollar : List ℕ → Bool
+no_dollar bs = no_dollar_aux bs (length bs)
+
+abbrev pub has_dollar : List ℕ → Bool
+has_dollar bs = cond (no_dollar bs) false true
+
+abbrev pub be32_to_i32 : ℕ → ℤ
+be32_to_i32 u = cond (ltb u 2147483648) (pos u) (pos u -ℤ pos 4294967296)
+
+abbrev pub err_msg_ok : List ℕ → List ℕ → Bool
+err_msg_ok payload msg =
+    cond (eqb (length payload) 0) (eqb (length msg) 0) (not (ltb (length payload * 2) (length msg)))
+
+abbrev pub dollar_count_ok : List ℕ → ℕ → Bool
+dollar_count_ok sql cnt =
+    cond (no_dollar sql) (eqb cnt 0) true
+
+abbrev pub is_ident_start_byte : ℕ → Bool
+is_ident_start_byte c =
+    (not (ltb c 65) && not (ltb 90 c))
+    || (not (ltb c 97) && not (ltb 122 c))
+    || eqb c 95
+
+abbrev pub is_ident_cont_byte : ℕ → Bool
+is_ident_cont_byte c =
+    is_ident_start_byte c || (not (ltb c 48) && not (ltb 57 c))
+
+unfoldable pub ident_cont_all : List ℕ → ℕ → Bool
+ident_cont_all bs zero = true
+ident_cont_all bs (suc i) = cond (ident_cont_all bs i) (is_ident_cont_byte (get_or bs i 0)) false
+
+abbrev pub valid_pg_ident : List ℕ → Bool
+valid_pg_ident bs =
+    cond (ltb (length bs) 1) false
+        (cond (ltb 63 (length bs)) false
+            (cond (is_ident_start_byte (get_or bs 0 0)) (ident_cont_all bs (length bs)) false))

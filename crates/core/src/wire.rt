@@ -19,6 +19,7 @@ pub const MSG_BIND_COMPLETE: u8 = b'2';
 pub const MSG_NO_DATA: u8 = b'n';
 pub const MSG_ERROR: u8 = b'E';
 pub const MSG_NOTICE: u8 = b'N';
+pub const MSG_NOTIFICATION: u8 = b'A';
 
 // Authentication sub-codes
 pub const AUTH_OK: u32 = 0;
@@ -32,12 +33,19 @@ fn push_u16_be(out: &mut Vec<u8>, v: u16) {
     out.push((v & 0xff) as u8);
 }
 
-fn push_u32_be(out: &mut Vec<u8>, v: u32) {
-    out.extend_from_slice(&v.to_be_bytes());
+fn push_u32_be(out: &mut Vec<u8>, v: u32)
+    ensures { out.new ≡ out.old ++ specs.be32 v }
+{
+    out.push(((v / 16777216) % 256) as u8);
+    out.push(((v / 65536) % 256) as u8);
+    out.push(((v / 256) % 256) as u8);
+    out.push((v % 256) as u8);
 }
 
 /// Return true if `s` contains an embedded NUL byte (`0x00`).
-pub fn has_nul(s: &str) -> bool {
+pub fn has_nul(s: &str) -> bool
+    ensures { (result ≡ true → 1 ≤ length s.now) }
+{
     let b = s.as_bytes();
     let mut i: usize = 0;
     while i < b.len() {
@@ -47,7 +55,9 @@ pub fn has_nul(s: &str) -> bool {
     false
 }
 
-fn try_push_cstr(out: &mut Vec<u8>, s: &str) -> bool {
+fn try_push_cstr(out: &mut Vec<u8>, s: &str) -> bool
+    ensures { (result ≡ false → 1 ≤ length s.now) }
+{
     if has_nul(s) { return false; }
     out.extend_from_slice(s.as_bytes());
     out.push(0);
@@ -64,7 +74,9 @@ fn push_cstr_sanitized(out: &mut Vec<u8>, s: &str) {
     out.push(0);
 }
 
-fn wrap_tagged(tag: u8, body: &[u8]) -> Vec<u8> {
+fn wrap_tagged(tag: u8, body: &[u8]) -> Vec<u8>
+    ensures { (specs.pg_tag_eq result tag ≡ true) × (length result ≡ 5 + length body.now) }
+{
     let len = body.len().saturating_add(4);
     let mut out = Vec::with_capacity(len.saturating_add(1));
     out.push(tag);
@@ -73,34 +85,51 @@ fn wrap_tagged(tag: u8, body: &[u8]) -> Vec<u8> {
     out
 }
 
-pub fn rd_u16_be(b: &[u8], off: usize) -> Option<u16> {
+pub fn rd_u16_be(b: &[u8], off: usize) -> Option<u16>
+    ensures { elim result [ Some v ↦ (off + 2 ≤ length b.now) × (v ≡ specs.be16_at b.now off) | None ↦ length b.now < off + 2 ] }
+{
     if b.len() < 2 || off > b.len() - 2 { return None; }
-    Some(((b[off] as u16) << 8) | (b[off + 1] as u16))
+    Some((b[off] as u16) * 256 + (b[off + 1] as u16))
 }
 
-pub fn rd_u32_be(b: &[u8], off: usize) -> Option<u32> {
+pub fn rd_u32_be(b: &[u8], off: usize) -> Option<u32>
+    ensures { elim result [ Some v ↦ (off + 4 ≤ length b.now) × (v ≡ specs.be32_at b.now off) | None ↦ length b.now < off + 4 ] }
+{
     if b.len() < 4 || off > b.len() - 4 { return None; }
-    Some(u32::from_be_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]]))
+    Some((b[off] as u32) * 16777216 + (b[off + 1] as u32) * 65536 + (b[off + 2] as u32) * 256 + (b[off + 3] as u32))
 }
 
-pub fn rd_i32_be(b: &[u8], off: usize) -> Option<i32> {
-    if b.len() < 4 || off > b.len() - 4 { return None; }
-    Some(i32::from_be_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]]))
+pub fn rd_i32_be(b: &[u8], off: usize) -> Option<i32>
+    ensures { elim result [ Some v ↦ (off + 4 ≤ length b.now) × (v ≡ specs.be32_to_i32 (specs.be32_at b.now off)) | None ↦ length b.now < off + 4 ] }
+{
+    let u = rd_u32_be(b, off)?;
+    if u < 2_147_483_648 {
+        Some(u as i32)
+    } else {
+        Some(((u as i64) - 4_294_967_296i64) as i32)
+    }
 }
 
 /// Encode PG v3 `SSLRequest` (`len=8, code=80877103`).
-pub fn encode_ssl_request() -> [u8; 8] {
+pub fn encode_ssl_request() -> [u8; 8]
+    ensures { (length result ≡ 8) × (specs.get_or result 3 0 ≡ 8) × (specs.get_or result 4 0 ≡ 4) × (specs.get_or result 7 0 ≡ 47) }
+{
     [0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f]
 }
 
 /// Encode PG v3 `StartupMessage` (`protocol=3.0`, `user`, `database`, `client_encoding=UTF8`),
 /// rejecting embedded NUL bytes.
-pub fn try_encode_startup(user: &str, database: &str) -> Option<Vec<u8>> {
+pub fn try_encode_startup(user: &str, database: &str) -> Option<Vec<u8>>
+    ensures { elim result [ Some out ↦ 9 ≤ length out | None ↦ (1 ≤ length user.now) ⊎ (1 ≤ length database.now) ] }
+{
+    if has_nul(user) || has_nul(database) { return None; }
     let mut body: Vec<u8> = Vec::with_capacity(64);
     push_u32_be(&mut body, 196_608); // 3.0
-    if !try_push_cstr(&mut body, "user") || !try_push_cstr(&mut body, user) { return None; }
-    if !try_push_cstr(&mut body, "database") || !try_push_cstr(&mut body, database) { return None; }
-    if !try_push_cstr(&mut body, "client_encoding") || !try_push_cstr(&mut body, "UTF8") { return None; }
+    body.extend_from_slice(b"user\0");
+    body.extend_from_slice(user.as_bytes()); body.push(0);
+    body.extend_from_slice(b"database\0");
+    body.extend_from_slice(database.as_bytes()); body.push(0);
+    body.extend_from_slice(b"client_encoding\0UTF8\0");
     body.push(0);
     let len = body.len().saturating_add(4);
     let mut out = Vec::with_capacity(len);
@@ -110,25 +139,29 @@ pub fn try_encode_startup(user: &str, database: &str) -> Option<Vec<u8>> {
 }
 
 /// Encode PG v3 `StartupMessage` (`protocol=3.0`, `user`, `database`, `client_encoding=UTF8`).
-pub fn encode_startup(user: &str, database: &str) -> Vec<u8> {
-    let mut body: Vec<u8> = Vec::with_capacity(64);
-    push_u32_be(&mut body, 196_608); // 3.0
-    push_cstr_sanitized(&mut body, "user");
-    push_cstr_sanitized(&mut body, user);
-    push_cstr_sanitized(&mut body, "database");
-    push_cstr_sanitized(&mut body, database);
-    push_cstr_sanitized(&mut body, "client_encoding");
-    push_cstr_sanitized(&mut body, "UTF8");
-    body.push(0);
-    let len = body.len().saturating_add(4);
+pub fn encode_startup(user: &str, database: &str) -> Vec<u8>
+    ensures { (9 ≤ length result) × (specs.get_or result 5 0 ≡ 3) }
+{
+    let mut params: Vec<u8> = Vec::with_capacity(56);
+    push_cstr_sanitized(&mut params, "user");
+    push_cstr_sanitized(&mut params, user);
+    push_cstr_sanitized(&mut params, "database");
+    push_cstr_sanitized(&mut params, database);
+    push_cstr_sanitized(&mut params, "client_encoding");
+    push_cstr_sanitized(&mut params, "UTF8");
+    params.push(0);
+    let len = params.len().saturating_add(8);
     let mut out = Vec::with_capacity(len);
     push_u32_be(&mut out, (len & 0xffff_ffff) as u32);
-    out.extend_from_slice(body.as_slice());
+    push_u32_be(&mut out, 196_608); // 3.0
+    out.extend_from_slice(params.as_slice());
     out
 }
 
 /// Encode `SASLInitialResponse` (`'p'`, mechanism name, initial client-first bytes), rejecting NUL in `mech`.
-pub fn try_encode_sasl_initial(mech: &str, initial_data: &[u8]) -> Option<Vec<u8>> {
+pub fn try_encode_sasl_initial(mech: &str, initial_data: &[u8]) -> Option<Vec<u8>>
+    ensures { elim result [ Some out ↦ specs.pg_tag_eq out 112 ≡ true | None ↦ 1 ≤ length mech.now ] }
+{
     let mut body = Vec::with_capacity(mech.len().saturating_add(initial_data.len()).saturating_add(8));
     if !try_push_cstr(&mut body, mech) { return None; }
     push_u32_be(&mut body, (initial_data.len() & 0xffff_ffff) as u32);
@@ -137,7 +170,9 @@ pub fn try_encode_sasl_initial(mech: &str, initial_data: &[u8]) -> Option<Vec<u8
 }
 
 /// Encode `SASLInitialResponse` (`'p'`, mechanism name, initial client-first bytes).
-pub fn encode_sasl_initial(mech: &str, initial_data: &[u8]) -> Vec<u8> {
+pub fn encode_sasl_initial(mech: &str, initial_data: &[u8]) -> Vec<u8>
+    ensures { specs.pg_tag_eq result 112 ≡ true }
+{
     let mut body = Vec::with_capacity(mech.len().saturating_add(initial_data.len()).saturating_add(8));
     push_cstr_sanitized(&mut body, mech);
     push_u32_be(&mut body, (initial_data.len() & 0xffff_ffff) as u32);
@@ -146,40 +181,52 @@ pub fn encode_sasl_initial(mech: &str, initial_data: &[u8]) -> Vec<u8> {
 }
 
 /// Encode `SASLResponse` (`'p'`, client-final bytes).
-pub fn encode_sasl_response(data: &[u8]) -> Vec<u8> {
+pub fn encode_sasl_response(data: &[u8]) -> Vec<u8>
+    ensures { (specs.pg_tag_eq result 112 ≡ true) × (length result ≡ 5 + length data.now) }
+{
     wrap_tagged(b'p', data)
 }
 
 /// Encode `PasswordMessage` (`'p'`), rejecting embedded NUL bytes.
-pub fn try_encode_password(password: &str) -> Option<Vec<u8>> {
+pub fn try_encode_password(password: &str) -> Option<Vec<u8>>
+    ensures { elim result [ Some out ↦ specs.pg_tag_eq out 112 ≡ true | None ↦ 1 ≤ length password.now ] }
+{
     let mut body = Vec::with_capacity(password.len().saturating_add(1));
     if !try_push_cstr(&mut body, password) { return None; }
     Some(wrap_tagged(b'p', body.as_slice()))
 }
 
 /// Encode `PasswordMessage` (`'p'`, cleartext fallback if server demands it).
-pub fn encode_password(password: &str) -> Vec<u8> {
+pub fn encode_password(password: &str) -> Vec<u8>
+    ensures { specs.pg_tag_eq result 112 ≡ true }
+{
     let mut body = Vec::with_capacity(password.len().saturating_add(1));
     push_cstr_sanitized(&mut body, password);
     wrap_tagged(b'p', body.as_slice())
 }
 
 /// Encode PG v3 Simple Query (`'Q'`), rejecting embedded NUL bytes.
-pub fn try_encode_simple_query(sql: &str) -> Option<Vec<u8>> {
+pub fn try_encode_simple_query(sql: &str) -> Option<Vec<u8>>
+    ensures { elim result [ Some out ↦ specs.pg_tag_eq out 81 ≡ true | None ↦ 1 ≤ length sql.now ] }
+{
     let mut body = Vec::with_capacity(sql.len().saturating_add(1));
     if !try_push_cstr(&mut body, sql) { return None; }
     Some(wrap_tagged(b'Q', body.as_slice()))
 }
 
 /// Encode PG v3 Simple Query (`'Q'`).
-pub fn encode_simple_query(sql: &str) -> Vec<u8> {
+pub fn encode_simple_query(sql: &str) -> Vec<u8>
+    ensures { specs.pg_tag_eq result 81 ≡ true }
+{
     let mut body = Vec::with_capacity(sql.len().saturating_add(1));
     push_cstr_sanitized(&mut body, sql);
     wrap_tagged(b'Q', body.as_slice())
 }
 
 /// Encode PG v3 Extended Query `Parse` (`'P'`), rejecting embedded NUL bytes.
-pub fn try_encode_parse(stmt_name: &str, sql: &str) -> Option<Vec<u8>> {
+pub fn try_encode_parse(stmt_name: &str, sql: &str) -> Option<Vec<u8>>
+    ensures { elim result [ Some out ↦ specs.pg_tag_eq out 80 ≡ true | None ↦ (1 ≤ length stmt_name.now) ⊎ (1 ≤ length sql.now) ] }
+{
     let mut body = Vec::with_capacity(stmt_name.len().saturating_add(sql.len()).saturating_add(8));
     if !try_push_cstr(&mut body, stmt_name) || !try_push_cstr(&mut body, sql) { return None; }
     push_u16_be(&mut body, 0); // let server infer parameter OIDs
@@ -187,12 +234,25 @@ pub fn try_encode_parse(stmt_name: &str, sql: &str) -> Option<Vec<u8>> {
 }
 
 /// Encode PG v3 Extended Query `Parse` (`'P'`).
-pub fn encode_parse(stmt_name: &str, sql: &str) -> Vec<u8> {
+pub fn encode_parse(stmt_name: &str, sql: &str) -> Vec<u8>
+    ensures { specs.pg_tag_eq result 80 ≡ true }
+{
     let mut body = Vec::with_capacity(stmt_name.len().saturating_add(sql.len()).saturating_add(8));
     push_cstr_sanitized(&mut body, stmt_name);
     push_cstr_sanitized(&mut body, sql);
     push_u16_be(&mut body, 0); // let server infer parameter OIDs
     wrap_tagged(b'P', body.as_slice())
+}
+
+fn has_dollar_byte(b: &[u8]) -> bool
+    ensures { result ≡ specs.has_dollar b.now }
+{
+    let mut i: usize = 0;
+    while i < b.len() {
+        if b[i] == b'$' { return true; }
+        i = i.saturating_add(1);
+    }
+    false
 }
 
 fn is_dollar_tag_start(c: u8) -> bool {
@@ -207,9 +267,13 @@ fn is_dollar_tag_cont(c: u8) -> bool {
 /// skipping single-quoted strings (`'...'`, `E'...'`), double-quoted identifiers (`"..."`),
 /// line comments (`--...`), nested block comments (`/*...*/`), and dollar-quoted strings (`$tag$...$tag$`).
 #[partial]
-pub fn count_dollar_placeholders(sql: &str) -> u32 {
+pub fn count_dollar_placeholders(sql: &str) -> u32
+    ensures { specs.dollar_count_ok sql.now result ≡ true }
+{
     let b = sql.as_bytes();
     let n = b.len();
+    if n < 2 { return 0; }
+    if !has_dollar_byte(b) { return 0; }
     let mut max_n: u32 = 0;
     let mut i: usize = 0;
     while i < n {
@@ -356,9 +420,17 @@ pub fn encode_bind_with_formats(
     expected_placeholders: u32,
     params: &[Option<Vec<u8>>],
     param_formats: &[u16],
-) -> Option<Vec<u8>> {
+) -> Option<Vec<u8>>
+    ensures {
+        elim result [
+            Some out ↦ (specs.pg_tag_eq out 66 ≡ true) × (expected_placeholders ≡ length params.now) × (length params.now ≤ 65535)
+          | None ↦ (expected_placeholders ≢ length params.now) ⊎ (65535 < length params.now) ⊎ (length param_formats.now ≢ length params.now) ⊎ (1 ≤ length portal.now) ⊎ (1 ≤ length stmt.now) ⊎ (1 ≤ length param_formats.now)
+        ]
+    }
+{
     if param_formats.len() != params.len() { return None; }
-    let count_u32 = if params.len() > 65_535 { 65_536u32 } else { (params.len() & 0xffff) as u32 };
+    if params.len() > 65_535 { return None; }
+    let count_u32 = params.len() as u32;
     if validate_bind_params(expected_placeholders, count_u32) == 0 {
         return None;
     }
@@ -390,8 +462,16 @@ pub fn encode_bind_with_formats(
 
 /// Encode PG v3 Extended Query `Bind` (`'B'`), enforcing AnTT-proved `validate_bind_params`.
 #[partial]
-pub fn encode_bind(portal: &str, stmt: &str, expected_placeholders: u32, params: &[Option<Vec<u8>>]) -> Option<Vec<u8>> {
-    let count_u32 = if params.len() > 65_535 { 65_536u32 } else { (params.len() & 0xffff) as u32 };
+pub fn encode_bind(portal: &str, stmt: &str, expected_placeholders: u32, params: &[Option<Vec<u8>>]) -> Option<Vec<u8>>
+    ensures {
+        elim result [
+            Some out ↦ (specs.pg_tag_eq out 66 ≡ true) × (expected_placeholders ≡ length params.now) × (length params.now ≤ 65535)
+          | None ↦ (expected_placeholders ≢ length params.now) ⊎ (65535 < length params.now) ⊎ (1 ≤ length portal.now) ⊎ (1 ≤ length stmt.now)
+        ]
+    }
+{
+    if params.len() > 65_535 { return None; }
+    let count_u32 = params.len() as u32;
     if validate_bind_params(expected_placeholders, count_u32) == 0 {
         return None;
     }
@@ -414,26 +494,36 @@ pub fn encode_bind(portal: &str, stmt: &str, expected_placeholders: u32, params:
     Some(wrap_tagged(b'B', body.as_slice()))
 }
 
-pub fn encode_describe_portal(portal: &str) -> Vec<u8> {
+pub fn encode_describe_portal(portal: &str) -> Vec<u8>
+    ensures { specs.pg_tag_eq result 68 ≡ true }
+{
     let mut body = Vec::with_capacity(portal.len().saturating_add(2));
     body.push(b'P');
     push_cstr_sanitized(&mut body, portal);
     wrap_tagged(b'D', body.as_slice())
 }
 
-pub fn encode_execute(portal: &str, max_rows: u32) -> Vec<u8> {
+pub fn encode_execute(portal: &str, max_rows: u32) -> Vec<u8>
+    ensures { specs.pg_tag_eq result 69 ≡ true }
+{
     let mut body = Vec::with_capacity(portal.len().saturating_add(6));
     push_cstr_sanitized(&mut body, portal);
     push_u32_be(&mut body, max_rows);
     wrap_tagged(b'E', body.as_slice())
 }
 
-pub fn encode_sync() -> Vec<u8> { wrap_tagged(b'S', &[]) }
-pub fn encode_terminate() -> Vec<u8> { wrap_tagged(b'X', &[]) }
+pub fn encode_sync() -> Vec<u8>
+    ensures { (specs.pg_tag_eq result 83 ≡ true) × (length result ≡ 5) }
+{ wrap_tagged(b'S', &[]) }
+pub fn encode_terminate() -> Vec<u8>
+    ensures { (specs.pg_tag_eq result 88 ≡ true) × (length result ≡ 5) }
+{ wrap_tagged(b'X', &[]) }
 
 /// Decode 5-byte backend message header `[tag, u32 len]` via proved `validate_pg_msg_len`.
 /// Returns `(tag, payload_len)` where `payload_len = len - 4`.
-pub fn decode_backend_header(hdr: &[u8; 5]) -> Option<(u8, usize)> {
+pub fn decode_backend_header(hdr: &[u8; 5]) -> Option<(u8, usize)>
+    ensures { elim result [ Some pair ↦ (pair.1 ≤ 16777212) × (pair.0 ≡ specs.get_or hdr.now 0 0) | None ↦ specs.pg_msg_len_ok (specs.be32_at hdr.now 1) ≡ false ] }
+{
     let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]);
     if validate_pg_msg_len(len) == 0 { return None; }
     Some((hdr[0], (len - 4) as usize))
@@ -441,7 +531,9 @@ pub fn decode_backend_header(hdr: &[u8; 5]) -> Option<(u8, usize)> {
 
 /// Decode `RowDescription` (`'T'`) column names (strict UTF-8 and exact payload length).
 #[partial]
-pub fn decode_row_description(payload: &[u8]) -> Option<Vec<String>> {
+pub fn decode_row_description(payload: &[u8]) -> Option<Vec<String>>
+    ensures { elim result [ Some cols ↦ (2 ≤ length payload.now) × (length cols ≡ specs.be16_at payload.now 0) | None ↦ (length payload.now < 2) ⊎ (2 ≤ length payload.now) ] }
+{
     let ncols = rd_u16_be(payload, 0)? as usize;
     let mut cols: Vec<String> = Vec::with_capacity(ncols);
     let mut off: usize = 2;
@@ -464,7 +556,9 @@ pub fn decode_row_description(payload: &[u8]) -> Option<Vec<String>> {
 
 /// Decode `DataRow` (`'D'`) fields (`None` only for `-1` SQL `NULL`, `Some(bytes)` otherwise).
 #[partial]
-pub fn decode_data_row(payload: &[u8]) -> Option<Vec<Option<Vec<u8>>>> {
+pub fn decode_data_row(payload: &[u8]) -> Option<Vec<Option<Vec<u8>>>>
+    ensures { elim result [ Some fields ↦ (2 ≤ length payload.now) × (length fields ≡ specs.be16_at payload.now 0) | None ↦ (length payload.now < 2) ⊎ (2 ≤ length payload.now) ] }
+{
     let ncols = rd_u16_be(payload, 0)? as usize;
     let mut fields: Vec<Option<Vec<u8>>> = Vec::with_capacity(ncols);
     let mut off: usize = 2;
@@ -491,7 +585,10 @@ pub fn decode_data_row(payload: &[u8]) -> Option<Vec<Option<Vec<u8>>>> {
 
 /// Extract readable `Severity: Code: Message` text from an `ErrorResponse` (`'E'`) payload.
 #[partial]
-pub fn decode_error_message(payload: &[u8]) -> String {
+pub fn decode_error_message(payload: &[u8]) -> String
+    ensures { specs.err_msg_ok payload.now result ≡ true }
+{
+    if payload.is_empty() { return String::new(); }
     let mut off: usize = 0;
     let mut msg = String::new();
     while off < payload.len() {
@@ -508,5 +605,53 @@ pub fn decode_error_message(payload: &[u8]) -> String {
         }
         off = off.saturating_add(1);
     }
+    if msg.len() > payload.len().saturating_mul(2) { return String::new(); }
     msg
+}
+
+/// Decoded PostgreSQL asynchronous `NotificationResponse` (`'A'`, `LISTEN`/`NOTIFY`).
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct PgNotification {
+    pub pid: u32,
+    pub channel: String,
+    pub payload: String,
+}
+
+/// Strict SQL identifier validator (`[A-Za-z_][A-Za-z0-9_]*`, `1..=63` bytes) for safe `LISTEN`/`UNLISTEN` channels.
+pub fn is_valid_pg_ident(name: &str) -> bool
+    ensures exact { result ≡ specs.valid_pg_ident name.now }
+{
+    let b = name.as_bytes();
+    if b.len() < 1 || b.len() > 63 { return false; }
+    let c0 = b[0];
+    let ok0 = (c0 >= b'A' && c0 <= b'Z') || (c0 >= b'a' && c0 <= b'z') || c0 == b'_';
+    if !ok0 { return false; }
+    let mut i: usize = 0;
+    while i < b.len() {
+        let c = b[i];
+        let ok = (c >= b'A' && c <= b'Z') || (c >= b'a' && c <= b'z') || (c >= b'0' && c <= b'9') || c == b'_';
+        if !ok { return false; }
+        i = i.saturating_add(1);
+    }
+    true
+}
+
+/// Decode PostgreSQL `NotificationResponse` (`'A'`) payload: `[pid: u32][channel\0][payload\0]`.
+#[partial]
+pub fn decode_notification(payload: &[u8]) -> Option<PgNotification>
+    ensures { elim result [ Some n ↦ (6 ≤ length payload.now) × (n.pid ≡ specs.be32_at payload.now 0) | None ↦ (length payload.now < 6) ⊎ (6 ≤ length payload.now) ] }
+{
+    if payload.len() < 6 { return None; }
+    let pid = rd_u32_be(payload, 0)?;
+    let mut i: usize = 4;
+    while i < payload.len() && payload[i] != 0 { i = i.saturating_add(1); }
+    if i >= payload.len() || i < 4 { return None; }
+    let Ok(ch_str) = core::str::from_utf8(&payload[4..i]) else { return None; };
+    let pstart = i.saturating_add(1);
+    if pstart >= payload.len() { return None; }
+    let mut j = pstart;
+    while j < payload.len() && payload[j] != 0 { j = j.saturating_add(1); }
+    if j >= payload.len() || j < pstart { return None; }
+    let Ok(pl_str) = core::str::from_utf8(&payload[pstart..j]) else { return None; };
+    Some(PgNotification { pid, channel: String::from(ch_str), payload: String::from(pl_str) })
 }

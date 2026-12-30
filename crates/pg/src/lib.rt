@@ -9,6 +9,7 @@ pub mod scram;
 
 pub use client::{PgClient, PgError, PgPool, PgRow, PgValue};
 pub use rattle_pg_core as core;
+pub use rattle_pg_core::{PgNotification, decode_notification, is_valid_pg_ident};
 pub use scram::{ScramChallenge, ScramClient, base64_decode, base64_encode, pbkdf2_hmac_sha256_32};
 
 #[test]
@@ -74,4 +75,34 @@ fn test_pg_row_get_i64_min_and_overflow() {
     assert_eq!(row.get_i64(0), Some(i64::MIN));
     assert_eq!(row.get_i64(1), Some(i64::MAX));
     assert_eq!(row.get_i64(2), None);
+}
+
+#[test]
+fn test_pg_row_typed_decoders_and_notification() {
+    let row = PgRow {
+        columns: vec![String::from("i"), String::from("b"), String::from("u"), String::from("j")],
+        fields: vec![
+            Some(b"-42".to_vec()),
+            Some(b"\\xdeadbeef".to_vec()),
+            Some(b"550e8400-e29b-41d4-a716-446655440000".to_vec()),
+            Some(b"{\"ok\":true}".to_vec()),
+        ],
+    };
+    assert_eq!(row.get_i32(0), Some(-42));
+    assert_eq!(row.get_bytes(1), Some(vec![0xde, 0xad, 0xbe, 0xef]));
+    let u = row.get_uuid(2).unwrap();
+    assert_eq!(u[0], 0x55);
+    assert_eq!(u[15], 0x00);
+    assert_eq!(row.get_json(3), Some("{\"ok\":true}"));
+
+    assert!(is_valid_pg_ident("jobs_wakeup_1"));
+    assert!(!is_valid_pg_ident("bad; DROP TABLE x"));
+    assert!(!is_valid_pg_ident("1starts_digit"));
+
+    let mut notif_bytes: Vec<u8> = vec![0, 0, 0x10, 0x01];
+    notif_bytes.extend_from_slice(b"jobs\0ping\0");
+    let n = decode_notification(notif_bytes.as_slice()).unwrap();
+    assert_eq!(n.pid, 0x1001);
+    assert_eq!(n.channel, "jobs");
+    assert_eq!(n.payload, "ping");
 }

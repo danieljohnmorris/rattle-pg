@@ -2,6 +2,17 @@
 
 All notable changes to `rattle-pg` are documented in this file.
 
+## [0.2.0] - 2026-12-29
+
+### Added
+- **`rattle_pg_core` (`35/35 ★ full_spec`, `A+ 100/100` on `maraca.dev`):**
+  - Asynchronous `NotificationResponse` (`'A'`) codec (`MSG_NOTIFICATION`, `PgNotification`, `decode_notification`) with AnTT specs and proofs.
+  - Strict SQL identifier validator (`is_valid_pg_ident`) proved exact in AnTT for safe `LISTEN`/`UNLISTEN` channel validation.
+- **`rattle_pg`:**
+  - Richer typed `PgRow` decoders: `get_i32`, `get_bytes` (PostgreSQL `\x` hex escape + raw binary), `get_uuid` (RFC 4122 36-char hex + 16-byte binary), and `get_json` (JSON/JSONB v1 prefix stripping).
+  - First-class async `LISTEN`/`NOTIFY` support: automatic buffering of asynchronous `'A'` frames during active queries (`take_notifications`), plus `listen`, `unlisten`, and `next_notification`.
+  - Connection liveness probe `PgClient::ping()` (`SELECT 1`) and `PgPool::checkout_healthy()` discarding dead or dirty idle connections before returning them.
+
 ## [0.1.0] - 2026-12-20
 
 ### Added

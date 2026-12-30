@@ -4,10 +4,11 @@
 
 <p align="center">
   <a href="https://github.com/danieljohnmorris/rattle-pg/actions/workflows/ci.yml"><img src="https://github.com/danieljohnmorris/rattle-pg/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://maraca.dev/#/seeds/rattle_pg_core"><img src="https://maraca.dev/badge/rattle_pg_core.svg" alt="rattle_pg_core proof"></a>
+  <a href="https://maraca.dev/#/seeds/rattle_pg_core"><img src="https://maraca.dev/badge/rattle_pg_core.svg?metric=score" alt="rattle_pg_core score"></a>
+  <a href="https://maraca.dev/#/seeds/rattle_pg"><img src="https://maraca.dev/badge/rattle_pg.svg" alt="rattle_pg proof"></a>
+  <a href="https://maraca.dev/#/seeds/rattle_pg"><img src="https://maraca.dev/badge/rattle_pg.svg?metric=score" alt="rattle_pg score"></a>
   <a href="https://danieljohnmorris.github.io/rattle-pg/"><img src="https://img.shields.io/badge/docs-rattle--pg-1D5B8C" alt="Docs"></a>
-  <a href="https://maraca.dev"><img src="https://img.shields.io/badge/maraca.dev-verified-1B6B4A" alt="maraca.dev"></a>
-  <img src="https://img.shields.io/badge/AnTT-0%20axioms%20%C2%B7%200%20holes-1B6B4A" alt="AnTT 0 axioms 0 holes">
-  <img src="https://img.shields.io/badge/C%20code-0%20lines-15181C" alt="0 C code">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-4B525C" alt="Apache-2.0"></a>
 </p>
 

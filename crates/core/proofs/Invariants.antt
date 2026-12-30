@@ -1,0 +1,33 @@
+-- Copyright 2026 Daniel Morris
+-- SPDX-License-Identifier: Apache-2.0
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use length, ◌≡◌, ◌≤◌, true
+from Rattle.rattle_pg_core.specs use no_dollar_aux, ident_cont_all
+from Rattle.rattle_pg_core.crate.given use
+    wire-decode_row_description-given,
+    wire-decode_data_row-given,
+    wire-has_dollar_byte-given,
+    wire-is_valid_pg_ident-given
+
+abbrev pub wire-decode_row_description {𝓁} : wire-decode_row_description-given {𝓁, _}
+wire-decode_row_description = record {
+    loop-c = λ now. (now.c ≤ now.ncols) × (length now.cols ≡ now.c);
+    loop-off = λ now. (now.c ≤ now.ncols) × (length now.cols ≡ now.c);
+}
+
+abbrev pub wire-decode_data_row {𝓁} : wire-decode_data_row-given {𝓁, _}
+wire-decode_data_row = record {
+    loop-c = λ now. (now.c ≤ now.ncols) × (length now.fields ≡ now.c);
+}
+
+abbrev pub wire-has_dollar_byte {𝓁} : wire-has_dollar_byte-given {𝓁, _}
+wire-has_dollar_byte = record {
+    loop-i = λ now. (now.i ≤ length now.args.b.now) × (no_dollar_aux now.args.b.now now.i ≡ true);
+}
+
+abbrev pub wire-is_valid_pg_ident {𝓁} : wire-is_valid_pg_ident-given {𝓁, _}
+wire-is_valid_pg_ident = record {
+    loop-i = λ now. (now.i ≤ length now.b.now) × (ident_cont_all now.b.now now.i ≡ true);
+}
