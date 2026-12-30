@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Coming from sqlx / pgx — rattle-pg v0.2.0</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Newsreader:opsz,wght@6..72,500;6..72,600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header class="site-header">
+    <div class="header-inner">
+      <a class="logo" href="index.html"><span>rattle-pg</span><span class="logo-ver">v0.2.0</span></a>
+      <nav class="nav-links">
+        <a href="index.html">Overview</a>
+        <a href="guide.html">Guide &amp; Interop</a>
+        <a href="from-sqlx.html" class="current">From sqlx / pgx</a>
+        <a href="proofs.html">AnTT Proofs</a>
+        <a href="https://github.com/danieljohnmorris/rattle-pg" class="nav-cta">GitHub</a>
+      </nav>
+    </div>
+  </header>
+  <main class="container" style="padding: 3rem 0 4rem;">
+    <h1>Coming from Rust <code>sqlx</code> or Go <code>pgx</code></h1>
+    <p class="lead"><code>rattle-pg</code> speaks PostgreSQL Wire Protocol v3.0 directly over <code>rattle-async</code> + <code>rattle-tls</code> with zero C, zero <code>libpq</code>, and an AnTT-proved protocol core.</p>
+
+    <h2>Concept Mapping</h2>
+    <table class="data-table">
+      <thead>
+        <tr><th>Task</th><th>Rust <code>sqlx</code> / Go <code>pgx</code></th><th><code>rattle-pg</code></th></tr>
+      </thead>
+      <tbody>
+        <tr><td>Install</td><td><code>cargo add sqlx</code> / <code>go get pgx/v5</code></td><td><code>maraca add rattle_pg</code></td></tr>
+        <tr><td>Connect + TLS 1.3</td><td><code>PgConnectOptions::ssl_mode(VerifyFull)</code></td><td><code>PgClient::connect_tls(stream, cfg)</code> (<code>SSLRequest</code> &rarr; <code>rattle_tls</code>)</td></tr>
+        <tr><td>Authentication</td><td>SCRAM-SHA-256 / MD5 / Cleartext</td><td>RFC 7677 SCRAM-SHA-256 via <code>rattle_tls_crypto</code> (proved core)</td></tr>
+        <tr><td>Parameterized query</td><td><code>sqlx::query("... $1").bind(v)</code></td><td><code>client.query_params("... $1", &amp;[PgParam::Text(...)])</code></td></tr>
+        <tr><td>Transactions</td><td><code>pool.begin().await?</code> &hellip; <code>tx.commit().await?</code></td><td><code>client.begin().await?</code> &hellip; <code>client.commit().await?</code> / <code>rollback()</code></td></tr>
+        <tr><td>Connection pool</td><td><code>PgPoolOptions::new().max_connections(n)</code></td><td><code>PgPool::new(cfg, max_conns)</code> (bounded checkout + reset)</td></tr>
+        <tr><td>Deterministic testing</td><td>Requires Docker Postgres</td><td>Runs over <code>rattle_async::SimCluster</code> + live Postgres 17 CI</td></tr>
+      </tbody>
+    </table>
+
+    <h2>What Changes in Rattle</h2>
+    <ul class="ledger">
+      <li><span class="ledger-key">Proved wire FSM</span><span class="ledger-val"><code>rattle_pg_core</code> proves transaction-state transitions (<code>Idle</code> / <code>InTx</code> / <code>FailedTx</code>), message length bounds, and SCRAM state transitions in AnTT (<code>★ full_spec</code>, 0 axioms, 0 holes).</span></li>
+      <li><span class="ledger-key">Zero C / OpenSSL</span><span class="ledger-val">No <code>libpq</code>, no OpenSSL dylibs, no C build scripts. TLS 1.3 and SCRAM-SHA-256 run in pure Rattle.</span></li>
+      <li><span class="ledger-key">Generic transport</span><span class="ledger-val"><code>PgClient&lt;S&gt;</code> works over real TCP, TLS 1.3, or deterministic simulated streams with identical code.</span></li>
+    </ul>
+  </main>
+
+  <footer class="site-footer">
+    <div class="footer-grid">
+      <div>
+        <a class="footer-brand" href="index.html"><span>rattle-pg</span></a>
+        <p class="footer-tagline">PostgreSQL v3 driver. Pure Rattle, zero C, AnTT-proved.</p>
+        <a class="footer-author" href="https://x.com/danielmorris" target="_blank" rel="noopener noreferrer">@danielmorris</a>
+      </div>
+      <div>
+        <div class="footer-heading">Rattle Libraries</div>
+        <div class="footer-lib-grid">
+          <a class="footer-link" href="https://danieljohnmorris.github.io/rattle-async/">rattle-async</a>
+          <a class="footer-link" href="https://danieljohnmorris.github.io/rattle-tls/">rattle-tls</a>
+          <a class="footer-link active" href="https://danieljohnmorris.github.io/rattle-pg/">rattle-pg</a>
+          <a class="footer-link" href="https://danieljohnmorris.github.io/rattle-migrate/">rattle-migrate</a>
+          <a class="footer-link" href="https://danieljohnmorris.github.io/rattle-jobs/">rattle-jobs</a>
+          <a class="footer-link" href="https://danieljohnmorris.github.io/rattle-probe/">rattle-probe</a>
+          <a class="footer-link" href="https://danieljohnmorris.github.io/rattle-prop/">rattle-prop</a>
+          <a class="footer-link" href="https://danieljohnmorris.github.io/rattle-cli/">rattle-cli</a>
+          <a class="footer-link" href="https://danieljohnmorris.github.io/rattle-h2/">rattle-h2</a>
+          <a class="footer-link" href="https://danieljohnmorris.github.io/rattle-web/">rattle-web</a>
+        </div>
+      </div>
+      <div>
+        <div class="footer-heading">Ecosystem</div>
+        <div class="footer-col-list">
+          <a class="footer-link" href="https://maraca.dev">maraca.dev</a>
+          <a class="footer-link" href="https://rattle-lang.org">rattle-lang.org</a>
+          <a class="footer-link" href="https://github.com/danieljohnmorris/rattle-pg">GitHub</a>
+        </div>
+      </div>
+    </div>
+    <div class="footer-bottom">
+      <span>Apache-2.0 License &middot; Part of the Rattle Verified Stack</span>
+      <a href="https://github.com/danieljohnmorris/rattle-pg">github.com/danieljohnmorris/rattle-pg</a>
+    </div>
+  </footer>
+  <script src="app.js"></script>
+</body>
+</html>
